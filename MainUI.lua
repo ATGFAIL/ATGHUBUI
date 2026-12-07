@@ -3172,7 +3172,8 @@ local moduleTree, moduleContext = {
 					{88, "ModuleScript", {"SubTabs"}},
 					{89, "ModuleScript", {"Tooltip"}},
 					{92, "ModuleScript", {"ProfileMenu"}},
-					{93, "ModuleScript", {"SettingsModal"}}
+					{93, "ModuleScript", {"SettingsModal"}},
+					{94, "ModuleScript", {"TabGroup"}}
 				}
 			}
 		}
@@ -3554,6 +3555,7 @@ local moduleFunctions = {
 				Recent = {},
 				RecentProfiles = {},
 				TabOrder = {},
+				GroupCollapsed = {},
 				Profiles = {},
 				CompactMode = false,
 				FocusMode = false,
@@ -3738,7 +3740,7 @@ local moduleFunctions = {
 			if scope ~= self.Scope then
 				self.Scope = scope
 				self.State = {
-					Favorites = {}, Recent = {}, RecentProfiles = {}, TabOrder = {}, Profiles = {},
+					Favorites = {}, Recent = {}, RecentProfiles = {}, TabOrder = {}, GroupCollapsed = {}, Profiles = {},
 					CompactMode = false, FocusMode = false, SmartConfirm = true
 				}
 				self:Load()
@@ -3790,7 +3792,7 @@ local moduleFunctions = {
 			self.TabById[tab.Id] = tab
 			table.insert(self.Tabs, tab)
 			self:Connect(tab.Frame.InputBegan, function(input)
-				if self.ArrangeMode and (input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch) then
+				if self.ArrangeMode and not tab.Group and (input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch) then
 					self.Drag = {Tab = tab, Start = input.Position, Input = input, Moved = false}
 				end
 			end)
@@ -3835,6 +3837,20 @@ local moduleFunctions = {
 			element._ATGEntry = entry
 			return entry
 		end
+		function Workspace:GetGroupCollapsed(id)
+			local saved = type(self.State.GroupCollapsed) == "table" and self.State.GroupCollapsed[id] or nil
+			if type(saved) == "boolean" then
+				return saved
+			end
+			return nil
+		end
+		function Workspace:SetGroupCollapsed(id, collapsed)
+			if type(self.State.GroupCollapsed) ~= "table" then
+				self.State.GroupCollapsed = {}
+			end
+			self.State.GroupCollapsed[id] = collapsed == true
+			self:SaveSoon()
+		end
 		function Workspace:ApplyTabOrder()
 			if #self.Tabs == 0 then
 				return
@@ -3857,6 +3873,9 @@ local moduleFunctions = {
 				tab.Frame.LayoutOrder = index * 10
 				table.insert(self.State.TabOrder, tab.Id)
 			end
+			if self.Window and type(self.Window.SyncTabGroupOrder) == "function" then
+				self.Window:SyncTabGroupOrder()
+			end
 		end
 		function Workspace:MoveTabTo(tab, target)
 			local ordered = {}
@@ -3878,6 +3897,9 @@ local moduleFunctions = {
 				tab.Frame.LayoutOrder = index * 10
 				table.insert(self.State.TabOrder, tab.Id)
 			end
+			if self.Window and type(self.Window.SyncTabGroupOrder) == "function" then
+				self.Window:SyncTabGroupOrder()
+			end
 			self:SaveSoon()
 		end
 		function Workspace:MoveDraggingTab(cursorY)
@@ -3897,16 +3919,28 @@ local moduleFunctions = {
 			table.sort(ordered, function(left, right)
 				return left.Frame.LayoutOrder < right.Frame.LayoutOrder
 			end)
+			-- nested tabs never move on their own; a group answers for its first child, measured on the group header
+			local function dropFrame(tab)
+				if tab.Group then
+					if tab.Group.Tabs[1] == tab and tab.Group.Header then
+						return tab.Group.Header
+					end
+					return nil
+				end
+				return tab.Frame
+			end
 			for _, tab in ipairs(ordered) do
-				if tab ~= dragged and tab.Frame.Visible and cursorY < tab.Frame.AbsolutePosition.Y + tab.Frame.AbsoluteSize.Y * 0.5 then
+				local frame = dropFrame(tab)
+				if frame and tab ~= dragged and tab.Frame.Visible and cursorY < frame.AbsolutePosition.Y + frame.AbsoluteSize.Y * 0.5 then
 					target = tab
 					break
 				end
 			end
 			if not target then
 				for index = #ordered, 1, -1 do
-					if ordered[index] ~= dragged and ordered[index].Frame.Visible then
-						target = ordered[index]
+					local candidate = ordered[index]
+					if candidate ~= dragged and candidate.Frame.Visible and (not candidate.Group or candidate.Group.Tabs[1] == candidate) then
+						target = candidate
 						break
 					end
 				end
@@ -3929,6 +3963,9 @@ local moduleFunctions = {
 				if type(tab.SetCollapsed) == "function" then
 					tab.SetCollapsed(compact)
 				end
+			end
+			if self.Window and type(self.Window.SyncTabGroups) == "function" then
+				self.Window:SyncTabGroups(compact, self.SearchActive == true or focus)
 			end
 		end
 		function Workspace:SetCompact(enabled)
@@ -5384,7 +5421,7 @@ local moduleFunctions = {
 				Library:SetPrivacyMode(config.HidePlayerName, config.PrivacyAlias, config.HideAvatar)
 			end
 			local window =
-				requireModule(Components.Window) {Parent = gui, Size = config.Size, Title = config.Title, SubTitle = config.SubTitle, TabWidth = config.TabWidth, ShowProfileCard = config.ShowProfileCard}
+				requireModule(Components.Window) {Parent = gui, Size = config.Size, Title = config.Title, SubTitle = config.SubTitle, TabWidth = config.TabWidth, ShowProfileCard = config.ShowProfileCard, TabGroupAccordion = config.TabGroupAccordion}
 			window.Library = Library
 			Library.Window = window
 			if Library.Workspace then
@@ -6432,7 +6469,7 @@ local moduleFunctions = {
 					}
 				)
 			NewDialog.Scale = New("UIScale", {Scale = 1})
-			local scaleMotor, setScale = Creator.SpringMotor(1.1, NewDialog.Scale, "Scale")
+			-- the dialog is never scaled any more (its text swam); it slides + fades instead, see setDialogSlide below
 			local dialogStroke = New("UIStroke", {Transparency = 1, ApplyStrokeMode = Enum.ApplyStrokeMode.Border, ThemeTag = {Color = "DialogBorder"}})
 			local dialogBorderFrame = New(
 				"Frame",
@@ -6460,13 +6497,26 @@ local moduleFunctions = {
 					}
 				)
 			local rootMotor, setRootTransparency = Creator.SpringMotor(1, NewDialog.Root, "GroupTransparency")
+			local dialogSlide = 0
+			local function setDialogSlide(offset)
+				dialogSlide = offset
+				if NewDialog.Root and NewDialog.Root.Parent then
+					NewDialog.Root.Position = UDim2.new(0.5, 0, 0.5, Creator.SnapPx(offset))
+				end
+			end
 			function NewDialog.Open(_self)
 				requireModule(Root).DialogOpen = true
-				NewDialog.Scale.Scale = Creator.ReducedMotion and 1 or 1.08
+				NewDialog.Scale.Scale = 1
 				setTintTransparency(0.65)
 				setRootTransparency(0)
 				Creator.SpringValue(dialogStroke, "Transparency", 0.5, 10, 1)
-				setScale(1)
+				if Creator.ReducedMotion then
+					setDialogSlide(0)
+				else
+					local start = Creator.PopupMotion.SlideIn + 6
+					setDialogSlide(start)
+					Creator.SpringValue(NewDialog.Root, "DlgSlide", 0, Creator.PopupMotion.EnterFreq, Creator.PopupMotion.EnterDamp, setDialogSlide, start)
+				end
 			end
 			function NewDialog.Close(_self)
 				if NewDialog._closed then
@@ -6482,7 +6532,9 @@ local moduleFunctions = {
 						Creator.SpringValue(desc, "Transparency", 1, 13, 1)
 					end
 				end
-				setScale(1.06)
+				if not Creator.ReducedMotion then
+					Creator.SpringValue(NewDialog.Root, "DlgSlide", Creator.PopupMotion.SlideOut + 2, Creator.PopupMotion.ExitFreq, Creator.PopupMotion.ExitDamp, setDialogSlide, dialogSlide)
+				end
 				task.delay(Creator.ReducedMotion and 0 or 0.16, function()
 					if NewDialog.TintFrame and NewDialog.TintFrame.Parent then
 						NewDialog.TintFrame:Destroy()
@@ -7310,8 +7362,8 @@ local moduleFunctions = {
 					Creator.SpringValue(cardBorder, "Transparency", 0.62, 9, 1)
 					Creator.SpringValue(iconStroke, "Transparency", 0.65, 9, 1)
 					if glassRimStroke then Creator.SpringValue(glassRimStroke, "Transparency", 0.42, 9, 1) end
-					Creator.SpringValue(NewNotification.Root, "Position", 0, 8, 0.85, function(x)
-						NewNotification.Root.Position = UDim2.fromOffset(x, 0)
+					Creator.SpringValue(NewNotification.Root, "Position", 0, 5.4, 0.92, function(x)
+						NewNotification.Root.Position = UDim2.fromOffset(Creator.SnapPx(x), 0)
 					end, slideStart)
 				end
 			end
@@ -7347,9 +7399,9 @@ local moduleFunctions = {
 					end
 				end
 				local startX = NewNotification.Root.Position.X.Offset
-				Creator.SpringValue(NewNotification.Root, "Position", slideStart, 10, 1, function(x)
+				Creator.SpringValue(NewNotification.Root, "Position", slideStart, 8, 1, function(x)
 					if NewNotification.Root and NewNotification.Root.Parent then
-						NewNotification.Root.Position = UDim2.fromOffset(x, 0)
+						NewNotification.Root.Position = UDim2.fromOffset(Creator.SnapPx(x), 0)
 					end
 				end, startX)
 				task.delay(0.24, cleanup)
@@ -7592,10 +7644,12 @@ local moduleFunctions = {
 
 			local currentBodyHeight = 0
 			local currentTargetBodyH = 0
+			local bodyAnimating = false -- fold/unfold spring in flight
 			local lastContentY = -1
 			local lastCollapsed = Section.Collapsed
 			local function applyBodyHeight(bodyH)
 				currentBodyHeight = bodyH
+				bodyAnimating = math.abs(bodyH - currentTargetBodyH) > 0.8
 				containerHolder.Size = UDim2.new(1, 0, 0, math.max(0, bodyH))
 				containerHolder.Visible = bodyH > 0.5
 				containerHolder.ClipsDescendants = Section.Collapsed or math.abs(bodyH - currentTargetBodyH) > 0.8
@@ -7626,10 +7680,14 @@ local moduleFunctions = {
 				lastCollapsed = Section.Collapsed
 				Section.Container.Size = UDim2.new(1, -bodyPadX * 2, 0, contentY)
 				local targetBodyH = Section.Collapsed and 0 or fullBodyH
+				-- the body becoming visible re-measures the layout; that echo must not cancel a running unfold and snap to the end
+				if not animate and not force and bodyAnimating and targetBodyH == currentTargetBodyH then
+					return
+				end
 				currentTargetBodyH = targetBodyH
 				if animate and not Creator.ReducedMotion then
 					containerHolder.ClipsDescendants = true
-					Creator.SpringValue(containerHolder, "BodyHeight", targetBodyH, 8.5, 0.94, applyBodyHeight, currentBodyHeight)
+					Creator.SpringValue(containerHolder, "BodyHeight", targetBodyH, 6.2, 1, applyBodyHeight, currentBodyHeight)
 				else
 					Creator.CancelSpring(containerHolder, "BodyHeight")
 					applyBodyHeight(targetBodyH)
@@ -7757,6 +7815,8 @@ local moduleFunctions = {
 		{Window = nil, Tabs = {}, Containers = {}, SelectedTab = 0, TabCount = 0}
 		function TabModule.Init(_self, window)
 			TabModule.Window = window
+			TabModule._initAt = os.clock()
+			TabModule._enterIndex = 0
 			return TabModule
 		end
 		function TabModule.GetCurrentTabPos(_self)
@@ -7764,9 +7824,17 @@ local moduleFunctions = {
 			if not activeTab or not activeTab.Frame or not TabModule.Window or not TabModule.Window.TabHolder then
 				return 0
 			end
-			local tabHolderY, tabY = TabModule.Window.TabHolder.AbsolutePosition.Y, activeTab.Frame.AbsolutePosition.Y
+			-- a tab inside a folded group is not on screen: the selector rests on the group header instead
+			local anchorFrame = activeTab.Frame
+			local group = activeTab.Group
+			if group and group.Header and type(group.IsOpen) == "function" and not group:IsOpen() then
+				anchorFrame = group.Header
+			end
+			local tabHolderY, tabY = TabModule.Window.TabHolder.AbsolutePosition.Y, anchorFrame.AbsolutePosition.Y
 			local scale = Creator.GetEffectiveScale(TabModule.Window.TabHolder)
-			return (tabY - tabHolderY) / scale
+			-- the selector bar is centred for a 34 px row; a smaller nested row shifts it by half the difference
+			local rowShift = anchorFrame == activeTab.Frame and ((activeTab.RowHeight or 34) - 34) / 2 or 0
+			return (tabY - tabHolderY) / scale + rowShift
 		end
 		function TabModule.New(_self, title, icon, parent)
 			local Library, window = requireModule(Root), TabModule.Window
@@ -7866,6 +7934,23 @@ local moduleFunctions = {
 			Tab.Label = Tab.Frame:FindFirstChild("TabLabel")
 			Tab.IconObject = Tab.Frame:FindFirstChild("TabIcon")
 			Tab.HasIcon = icon ~= nil
+			if not Creator.ReducedMotion and (Tab.Label or Tab.IconObject) then
+				local opening = os.clock() - (TabModule._initAt or 0) < 1.2
+				TabModule._enterIndex = (TabModule._enterIndex or 0) + 1
+				local delay = opening and math.min(0.1 + (TabModule._enterIndex - 1) * 0.045, 0.45) or 0
+				Tab._entering = true
+				if Tab.Label then Tab.Label.TextTransparency = 1 end
+				if Tab.IconObject then Tab.IconObject.ImageTransparency = 1 end
+				task.delay(delay, function()
+					Tab._entering = false
+					if not (Tab.Frame and Tab.Frame.Parent) then
+						return
+					end
+					local selected = Tab.Selected == true
+					if Tab.Label then Creator.SpringValue(Tab.Label, "TextTransparency", selected and 0 or 0.08, 5.5, 1) end
+					if Tab.IconObject then Creator.SpringValue(Tab.IconObject, "ImageTransparency", selected and 0 or 0.04, 5.5, 1) end
+				end)
+			end
 			local tabBadgeText = New(
 				"TextLabel",
 				{
@@ -8126,29 +8211,42 @@ local moduleFunctions = {
 					Creator.SpringValue(tab.Stroke, "Transparency", 1, 10, 1)
 				end
 				if tab.Label then
-					Creator.SpringValue(tab.Label, "TextTransparency", 0.08, 10, 1)
+					if not tab._entering then Creator.SpringValue(tab.Label, "TextTransparency", 0.08, 10, 1) end
 				end
 				if tab.IconObject then
 					Creator.OverrideTag(tab.IconObject, {ImageColor3 = "SubText"})
-					Creator.SpringValue(tab.IconObject, "ImageTransparency", 0.04, 10, 1)
+					if not tab._entering then Creator.SpringValue(tab.IconObject, "ImageTransparency", 0.04, 10, 1) end
 				end
 			end
 			targetTab.SetTransparency(0.88)
 			targetTab.Selected = true
+			-- selecting a tab inside a folded group (search, command palette, code) opens the group
+			if targetTab.Group and targetTab.Group.Collapsed and not targetTab.Group.Compact and type(targetTab.Group.SetCollapsed) == "function" then
+				targetTab.Group:SetCollapsed(false)
+			end
+			if window and type(window.UpdateTabGroups) == "function" then
+				window:UpdateTabGroups()
+			end
 			if targetTab.Stroke then
 				Creator.SpringValue(targetTab.Stroke, "Transparency", 0.78, 10, 1)
 			end
 			if targetTab.Label then
-				Creator.SpringValue(targetTab.Label, "TextTransparency", 0, 10, 1)
+				if not targetTab._entering then Creator.SpringValue(targetTab.Label, "TextTransparency", 0, 10, 1) end
 			end
 			if targetTab.IconObject then
 				Creator.OverrideTag(targetTab.IconObject, {ImageColor3 = "Accent"})
-				Creator.SpringValue(targetTab.IconObject, "ImageTransparency", 0, 10, 1)
+				if not targetTab._entering then Creator.SpringValue(targetTab.IconObject, "ImageTransparency", 0, 10, 1) end
 			end
 			if library.Workspace and type(library.Workspace.TouchTab) == "function" then
 				library.Workspace:TouchTab(targetTab)
 			end
+			local titleChanged = window.TabDisplay.Text ~= targetTab.Name
 			window.TabDisplay.Text = targetTab.Name
+			if titleChanged and not Creator.ReducedMotion then
+				-- the page title crossfades while the page glides in: a cheap cue that the view changed
+				window.TabDisplay.TextTransparency = 1
+				Creator.SpringValue(window.TabDisplay, "TextTransparency", 0, 8, 1)
+			end
 			TranslationSystem:Register(window.TabDisplay, targetTab.Name, "Text")
 			window.SelectorPosMotor:setGoal(Spring(TabModule:GetCurrentTabPos(), {frequency = 4.0, dampingRatio = 0.86}))
 			for _, container in next, TabModule.Containers do
@@ -8163,7 +8261,7 @@ local moduleFunctions = {
 				return
 			end
 			-- Instant crisp tab swap + subtle spring glide-in (no nested CanvasGroup UIStroke ghosting).
-			window.ContainerPosMotor:setGoal(Instant(100))
+			window.ContainerPosMotor:setGoal(Instant(98)) -- 6 px glide (was 8): enough to read as a transition, not enough to feel like a jump
 			window.ContainerPosMotor:setGoal(Spring(92, {frequency = 7.5}))
 			window.ContainerBackMotor:setGoal(Instant(0))
 		end
@@ -9353,20 +9451,87 @@ local moduleFunctions = {
 			local animYOffset = 0
 			local function setVisualYOffset(y)
 				animYOffset = y
-				visualFrame.Position = UDim2.new(0.5, 0, 0.5, y)
-				windowShadow.Position = UDim2.new(0.5, 0, 0.5, y + 4)
+				visualFrame.Position = UDim2.new(0.5, 0, 0.5, Creator.SnapPx(y))
+				windowShadow.Position = UDim2.new(0.5, 0, 0.5, Creator.SnapPx(y) + 4)
 			end
 			local function applyCombinedScale()
 				windowUIScale.Scale = Creator.DPIScale
 			end
-			-- Smooth macOS/Apple Glass entrance spring (center-scaled + subtle float-up) without CanvasGroup downsampling blur.
+			-- Whole-window fade. The window is wrapped in a CanvasGroup ONLY while it fades: a permanent CanvasGroup blurs text at
+			-- non-1 DPI scales (and once left tab UIStrokes behind), so outside a transition the tree is exactly what it always was.
+			-- Measured: strokes and text fade as one piece inside the wrapper.
+			local WRAP_PAD = 24 -- the wrapper is this much bigger on every side so the slide is never clipped
+			local fadeWrap
+			local fadeGen = 0
+			local function wrapForFade()
+				if fadeWrap and fadeWrap.Parent then
+					return fadeWrap
+				end
+				fadeWrap = New(
+					"CanvasGroup",
+					{
+						Name = "WindowFade",
+						BackgroundTransparency = 1,
+						AnchorPoint = Vector2.new(0.5, 0.5),
+						Position = UDim2.fromScale(0.5, 0.5),
+						Size = UDim2.new(1, WRAP_PAD * 2, 1, WRAP_PAD * 2),
+						GroupTransparency = 0,
+						ZIndex = 1,
+						Parent = Window.Root
+					}
+				)
+				visualFrame.Size = UDim2.new(1, -WRAP_PAD * 2, 1, -WRAP_PAD * 2)
+				visualFrame.Parent = fadeWrap
+				return fadeWrap
+			end
+			local function unwrapFade()
+				if not fadeWrap then
+					return
+				end
+				Creator.CancelSpring(fadeWrap, "GroupTransparency")
+				if visualFrame.Parent == fadeWrap and Window.Root and Window.Root.Parent then
+					visualFrame.Size = UDim2.fromScale(1, 1)
+					visualFrame.Parent = Window.Root
+				end
+				fadeWrap:Destroy()
+				fadeWrap = nil
+			end
+			-- fade in + rise (startY px below its place). Entering mid-way through a fade-out continues from where it is.
+			local function fadeWindowIn(startY)
+				fadeGen += 1
+				local gen = fadeGen
+				local existed = fadeWrap ~= nil and fadeWrap.Parent ~= nil
+				local wrap = wrapForFade()
+				if not existed then
+					wrap.GroupTransparency = 1
+					windowShadow.ImageTransparency = 1
+					setVisualYOffset(startY)
+				end
+				Creator.SpringValue(wrap, "GroupTransparency", 0, 3.4, 1)
+				Creator.SpringValue(windowShadow, "ImageTransparency", 0.72, 3.2, 1)
+				Creator.SpringValue(visualFrame, "YOffset", 0, 3.6, 1, setVisualYOffset, animYOffset)
+				task.delay(1.0, function()
+					if gen == fadeGen then
+						unwrapFade()
+					end
+				end)
+			end
+			-- fade out + sink a few pixels, then onHidden() (unless something else started in the meantime)
+			local function fadeWindowOut(onHidden)
+				fadeGen += 1
+				local gen = fadeGen
+				local wrap = wrapForFade()
+				Creator.SpringValue(wrap, "GroupTransparency", 1, 5, 1)
+				Creator.SpringValue(windowShadow, "ImageTransparency", 1, 5, 1)
+				Creator.SpringValue(visualFrame, "YOffset", 14, 4.4, 1, setVisualYOffset, animYOffset)
+				task.delay(0.3, function()
+					if gen == fadeGen then
+						onHidden()
+					end
+				end)
+			end
 			if not Creator.ReducedMotion then
-				animUIScale.Scale = 0.92
-				windowShadow.ImageTransparency = 1
-				setVisualYOffset(14)
-				Creator.SpringValue(animUIScale, "Scale", 1, 6.4, 0.86)
-				Creator.SpringValue(windowShadow, "ImageTransparency", 0.72, 6.8, 1)
-				Creator.SpringValue(visualFrame, "YOffset", 0, 6.4, 0.88, setVisualYOffset, animYOffset)
+				fadeWindowIn(14)
 			end
 			Window.TitleBar = requireModule(moduleScript.Parent.TitleBar) {Title = config.Title, SubTitle = config.SubTitle, Parent = visualFrame, Window = Window}
 			if requireModule(Root).UseAcrylic then
@@ -9407,7 +9572,7 @@ local moduleFunctions = {
 						if goal._frequency and not Creator.ReducedMotion then
 							Creator.SpringValue(Window.ContainerHolder, "Position", goal._targetValue, goal._frequency, goal._dampingRatio or 1, function(y)
 								containerPosY = y
-								Window.ContainerHolder.Position = UDim2.fromOffset(config.TabWidth + 32, y)
+								Window.ContainerHolder.Position = UDim2.fromOffset(config.TabWidth + 32, Creator.SnapPx(y)) -- whole pixels: page text must not shimmer while it glides in
 							end, containerPosY)
 						else
 							Creator.CancelSpring(Window.ContainerHolder, "Position")
@@ -9494,6 +9659,9 @@ local moduleFunctions = {
 							tab.SetCollapsed(collapsed)
 						end
 					end
+				end
+				for _, group in ipairs(Window.TabGroups or {}) do
+					group:SetCompact(collapsed)
 				end
 			end
 			function Window.SetTabWidth(_self, width, instant)
@@ -9856,15 +10024,15 @@ local moduleFunctions = {
 						Creator.CancelSpring(visualFrame, "YOffset")
 						Creator.CancelSpring(windowShadow, "ImageTransparency")
 						animUIScale.Scale = 1
+						fadeGen += 1
+						unwrapFade()
 						windowShadow.ImageTransparency = 0.72
 						setVisualYOffset(0)
 						Window.Root.Visible = false
 					else
-						Creator.SpringValue(animUIScale, "Scale", 0.92, 8.0, 1)
-						Creator.SpringValue(windowShadow, "ImageTransparency", 1, 9.0, 1)
-						Creator.SpringValue(visualFrame, "YOffset", 14, 8.0, 1, setVisualYOffset, animYOffset)
-						task.delay(0.18, function()
+						fadeWindowOut(function()
 							if myTransition == minimizeTransitionId and Window.Minimized and Window.Root and Window.Root.Parent then
+								unwrapFade()
 								Window.Root.Visible = false
 								if Window.AcrylicPaint and type(Window.AcrylicPaint.SyncVisibility) == "function" then
 									Window.AcrylicPaint.SyncVisibility()
@@ -9879,6 +10047,8 @@ local moduleFunctions = {
 						Creator.CancelSpring(visualFrame, "YOffset")
 						Creator.CancelSpring(windowShadow, "ImageTransparency")
 						animUIScale.Scale = 1
+						fadeGen += 1
+						unwrapFade()
 						windowShadow.ImageTransparency = 0.72
 						setVisualYOffset(0)
 						if Window.AcrylicPaint and type(Window.AcrylicPaint.SyncVisibility) == "function" then
@@ -9886,14 +10056,7 @@ local moduleFunctions = {
 						end
 					else
 						Creator.CancelSpring(animUIScale, "Scale")
-						Creator.CancelSpring(visualFrame, "YOffset")
-						Creator.CancelSpring(windowShadow, "ImageTransparency")
-						animUIScale.Scale = 0.92
-						windowShadow.ImageTransparency = 1
-						setVisualYOffset(14)
-						Creator.SpringValue(animUIScale, "Scale", 1, 6.4, 0.86)
-						Creator.SpringValue(windowShadow, "ImageTransparency", 0.72, 6.8, 1)
-						Creator.SpringValue(visualFrame, "YOffset", 0, 6.4, 0.88, setVisualYOffset, animYOffset)
+						fadeWindowIn(12)
 						task.delay(0.06, function()
 							if myTransition == minimizeTransitionId and not Window.Minimized and Window.Root and Window.Root.Parent then
 								if Window.AcrylicPaint and type(Window.AcrylicPaint.SyncVisibility) == "function" then
@@ -9959,11 +10122,77 @@ local moduleFunctions = {
 			end
 			TabModule = requireModule(Components.Tab):Init(Window)
 			function Window.AddTab(_self, tabConfig)
-				local tab = TabModule:New(tabConfig.Title, tabConfig.Icon, Window.TabHolder)
+				local group = type(tabConfig.Group) == "table" and tabConfig.Group.Body and tabConfig.Group or nil
+				local tab = TabModule:New(tabConfig.Title, tabConfig.Icon, group and group.Body or Window.TabHolder)
+				if group then
+					-- set before RegisterTab so the Workspace (drag-arrange, search) already knows this tab is nested
+					tab.Group, tab.Indent = group, requireModule(Components.TabGroup).INDENT
+					table.insert(group.Tabs, tab)
+					group:StyleTab(tab)
+				end
 				if Window.Library and Window.Library.Workspace and type(Window.Library.Workspace.RegisterTab) == "function" then
 					Window.Library.Workspace:RegisterTab(tab, tabConfig)
 				end
+				if group then
+					group:Refresh(false)
+					Window:SyncTabGroupOrder()
+				end
 				return tab
+			end
+			-- ===== Nested sidebar menu: collapsible tab groups =====
+			Window.TabGroups = {}
+			Window.TabGroupAccordion = config.TabGroupAccordion == true
+			function Window.RefreshSelector(_self, animated)
+				if not TabModule or not Window.SelectorPosMotor then
+					return
+				end
+				local position = TabModule:GetCurrentTabPos()
+				if animated and not Creator.ReducedMotion then
+					Window.SelectorPosMotor:setGoal(Spring(position, {frequency = 7, dampingRatio = 0.9}))
+				else
+					Window.SelectorPosMotor:setGoal(Instant(position))
+				end
+			end
+			function Window.AddTabGroup(_self, groupConfig)
+				local group = requireModule(Components.TabGroup).New(Window, groupConfig, Window.TabHolder)
+				table.insert(Window.TabGroups, group)
+				Window:SyncTabGroupOrder()
+				if #Window.TabGroups == 1 then
+					-- group heights animate: keep the selector glued to the selected tab while rows move
+					Creator.AddSignal(Window.TabHolder.UIListLayout:GetPropertyChangedSignal "AbsoluteContentSize", function()
+						Window:RefreshSelector(true)
+					end)
+				end
+				return group
+			end
+			-- a group sits where its first child was created: order = first child - 1
+			function Window.SyncTabGroupOrder(_self)
+				for _, group in ipairs(Window.TabGroups) do
+					local first
+					for _, tab in ipairs(group.Tabs) do
+						local order = tab.Frame and tab.Frame.LayoutOrder
+						if order and (not first or order < first) then
+							first = order
+						end
+					end
+					if first then
+						group.Root.LayoutOrder = first - 1
+					end
+				end
+			end
+			function Window.UpdateTabGroups(_self)
+				for _, group in ipairs(Window.TabGroups) do
+					group:UpdateSelection()
+				end
+			end
+			-- called by the Workspace after search / focus / compact changed which tabs are visible
+			function Window.SyncTabGroups(_self, compact, filterActive)
+				for _, group in ipairs(Window.TabGroups) do
+					if group.Compact ~= (compact == true) then
+						group:SetCompact(compact)
+					end
+					group:SyncFilter(filterActive)
+				end
 			end
 			function Window.SelectTab(_self, tab)
 				if type(tab) == "table" and type(tab.Index) == "number" then
@@ -9977,7 +10206,10 @@ local moduleFunctions = {
 			local hoveredTab, hoverPillY, hoverPillVisible, hoverLeaveGen = nil, 0, false, 0
 			local function setHoverPillY(y)
 				hoverPillY = y
-				tabHoverPill.Position = UDim2.fromOffset(2, y)
+				local indent = hoveredTab and hoveredTab.Indent or 0
+				local rowHeight = hoveredTab and hoveredTab.RowHeight or 34
+				tabHoverPill.Position = UDim2.fromOffset(2 + indent, y)
+				tabHoverPill.Size = UDim2.new(1, -4 - indent * 1.4, 0, rowHeight)
 			end
 			function Window.HoverTab(_self, tab)
 				if not tab or not tab.Frame or not Window.TabHolder then
@@ -10528,6 +10760,51 @@ local moduleFunctions = {
 			}
 			activeColorCount += 1
 			ensureSpringScheduler()
+		end
+
+		-- Motion language shared by every popup / modal. Popups used to grow with a UIScale (0.94 -> 1, the dialog even 1.08 -> 1):
+		-- text re-rasterised at a different size on every frame and "swam". Now they fade in and slide a few pixels, and the slide is
+		-- snapped to whole pixels so glyphs stay crisp.
+		Creator.PopupMotion = {
+			SlideIn = 10, -- px travelled while entering
+			SlideOut = 4, -- px travelled while leaving
+			EnterFreq = 4.4, -- unhurried arrival (~0.25 s); critically damped so text never overshoots
+			EnterDamp = 1,
+			ExitFreq = 9,
+			ExitDamp = 1,
+			FadeInFreq = 6.2,
+			FadeOutFreq = 11,
+			Unfold = 0.8, -- a downward popup starts at this fraction of its height and unfolds to 1 (text stays put, the edge moves)
+			UnfoldCap = 64 -- px: biggest unfold travel, so tall lists do not look like they stretch
+		}
+		function Creator.SnapPx(value)
+			return math.floor(value + 0.5)
+		end
+
+		-- Fades a CanvasGroup AND its own UIStroke together. GroupTransparency does not cover a UIStroke that is a direct child of the
+		-- group (it is drawn outside the group's texture), so without this the border is left behind while the content has gone.
+		-- strokeRest = the stroke's visible Transparency (default 0).
+		function Creator.FadeGroup(group, target, freq, strokeRest, instant)
+			if not group then
+				return
+			end
+			local stroke = group:FindFirstChildWhichIsA("UIStroke")
+			local strokeTarget = target >= 1 and 1 or (strokeRest or 0)
+			Creator.CancelSpring(group, "GroupTransparency")
+			if stroke then
+				Creator.CancelSpring(stroke, "Transparency")
+			end
+			if instant or Creator.ReducedMotion then
+				group.GroupTransparency = target
+				if stroke then
+					stroke.Transparency = strokeTarget
+				end
+			else
+				Creator.SpringValue(group, "GroupTransparency", target, freq or Creator.PopupMotion.FadeInFreq, 1)
+				if stroke then
+					Creator.SpringValue(stroke, "Transparency", strokeTarget, freq or Creator.PopupMotion.FadeInFreq, 1)
+				end
+			end
 		end
 
 		function Creator.CancelSpring(instance, property)
@@ -11965,16 +12242,19 @@ local moduleFunctions = {
 					end)
 				end
 
-				Colorpicker._SetAnimScale = function(target, instant)
+				-- the popover never scales (its text would swim); it fades and slides a few whole pixels instead
+				local slideY = 0
+				local function setPopSlide(y)
+					slideY = y
+					popoverCard.Position = UDim2.fromOffset(0, Creator.SnapPx(y))
+				end
+				Colorpicker._SetSlide = function(target, instant, freq, damp)
+					Creator.CancelSpring(popoverCard, "PopSlide")
 					if instant or Creator.ReducedMotion then
-						Creator.CancelSpring(popoverScale, "Scale")
-						animS = target
-						syncPopScale()
+						setPopSlide(target)
 					else
-						Creator.SpringValue(popoverScale, "Scale", target, 10, 0.85, function(v)
-							animS = v
-							syncPopScale()
-						end, animS)
+						local M = Creator.PopupMotion
+						Creator.SpringValue(popoverCard, "PopSlide", target, freq or M.EnterFreq, damp or M.EnterDamp, setPopSlide, slideY)
 					end
 				end
 			end
@@ -12026,18 +12306,18 @@ local moduleFunctions = {
 					popoverCard.GroupTransparency = 0
 					if popoverShadow then popoverShadow.ImageTransparency = 0.58 end
 					fadePopoverStrokes(false, true)
-					Colorpicker._SetAnimScale(1, true)
+					Colorpicker._SetSlide(0, true)
 				else
 					popoverCard.GroupTransparency = 1
 					if popoverShadow then popoverShadow.ImageTransparency = 1 end
 					fadePopoverStrokes(true, true)
-					Colorpicker._SetAnimScale(0.92, true)
+					Colorpicker._SetSlide(Creator.PopupMotion.SlideIn, true)
 					Creator.SpringValue(popoverCard, "GroupTransparency", 0, 10, 1)
 					fadePopoverStrokes(false, false)
 					if popoverShadow then
 						Creator.SpringValue(popoverShadow, "ImageTransparency", 0.58, 10, 1)
 					end
-					Colorpicker._SetAnimScale(1)
+					Colorpicker._SetSlide(0)
 				end
 
 				table.insert(openConnections, Creator.AddSignal(swatchButton:GetPropertyChangedSignal("AbsolutePosition"), repositionPopover))
@@ -12090,8 +12370,8 @@ local moduleFunctions = {
 				if popoverShadow then
 					Creator.SpringValue(popoverShadow, "ImageTransparency", 1, 12, 1)
 				end
-				if Colorpicker._SetAnimScale then
-					Colorpicker._SetAnimScale(0.94)
+				if Colorpicker._SetSlide then
+					Colorpicker._SetSlide(Creator.PopupMotion.SlideOut, false, Creator.PopupMotion.ExitFreq, Creator.PopupMotion.ExitDamp)
 				end
 				task.delay(0.16, function()
 					if myTransition == openTransitionId and not Colorpicker.Opened and popoverCanvas and popoverCanvas.Parent then
@@ -12407,6 +12687,7 @@ local moduleFunctions = {
 
 			local searchBox, searchBoxStroke, clearButton, clearButtonStroke, clearIcon
 			local selectAllButton, dropdownListLayout, dropdownScrollFrame, dropdownHolderFrame, dropdownHolderCanvas, dropdownShadow, emptyStateLabel
+			local dropdownBorderStroke -- the UIStroke on the CanvasGroup is NOT covered by GroupTransparency, so it is faded by hand
 			local ddAnimScale, ddHoverStroke
 
 			local function showClearButton(instant)
@@ -12473,7 +12754,22 @@ local moduleFunctions = {
 			local function setCardYOffset(y)
 				ddCardYOffset = y
 				if dropdownHolderFrame then
-					dropdownHolderFrame.Position = UDim2.new(0.5, 0, openedUpward and 1 or 0, y)
+					dropdownHolderFrame.Position = UDim2.new(0.5, 0, openedUpward and 1 or 0, Creator.SnapPx(y))
+				end
+			end
+
+			-- Unfold: a popup that opens downward starts a little shorter and grows to full height. The rows are top-aligned so
+			-- they do not move; only the clipping edge travels, which reads as the menu coming out of the trigger.
+			local function setUnfold(u)
+				if not dropdownHolderFrame or not dropdownHolderCanvas then
+					return
+				end
+				if openedUpward or u >= 1 then
+					dropdownHolderFrame.Size = UDim2.fromScale(1, 1)
+				else
+					local M = Creator.PopupMotion
+					local cut = math.min(M.UnfoldCap, dropdownHolderCanvas.Size.Y.Offset * (1 - M.Unfold))
+					dropdownHolderFrame.Size = UDim2.new(1, 0, 1, -Creator.SnapPx((1 - u) * cut))
 				end
 			end
 
@@ -12886,12 +13182,14 @@ local moduleFunctions = {
 
 				ddAnimScale = New("UIScale", {Scale = 1})
 				table.insert(uChildren, ddAnimScale)
+				-- CanvasGroup: rows, search box and scrollbar fade as one piece
 				dropdownHolderFrame = New(
-					"Frame",
+					"CanvasGroup",
 					{
 						Size = UDim2.fromScale(1, 1),
 						AnchorPoint = Vector2.new(0.5, 0),
 						Position = UDim2.fromScale(0.5, 0),
+						GroupTransparency = 1,
 						ClipsDescendants = true,
 						Active = true,
 						BackgroundTransparency = 0.03,
@@ -12900,6 +13198,8 @@ local moduleFunctions = {
 					},
 					uChildren
 				)
+				dropdownBorderStroke = dropdownHolderFrame:FindFirstChildWhichIsA("UIStroke")
+				dropdownBorderStroke.Transparency = 1
 
 				local ddScale = New("UIScale", {Scale = Creator.DPIScale})
 				Creator.RegisterDPIScale(ddScale, function(scale)
@@ -13084,23 +13384,35 @@ local moduleFunctions = {
 					Dropdown._HoverStroke.Transparency = 1
 				end
 
+				if ddAnimScale then
+					Creator.CancelSpring(ddAnimScale, "Scale")
+					ddAnimScale.Scale = 1 -- the list is never scaled (its text would swim)
+				end
+				Creator.CancelSpring(dropdownHolderFrame, "GroupTransparency")
+				Creator.CancelSpring(dropdownBorderStroke, "Transparency")
+				Creator.CancelSpring(dropdownHolderFrame, "CardY")
+				Creator.CancelSpring(dropdownHolderFrame, "Unfold")
 				if Creator.ReducedMotion then
-					if ddAnimScale then ddAnimScale.Scale = 1 end
+					setUnfold(1)
+					dropdownHolderFrame.GroupTransparency = 0
+					dropdownBorderStroke.Transparency = 0.18
 					setCardYOffset(0)
 					if dropdownShadow then dropdownShadow.ImageTransparency = 0.52 end
 				else
-					-- HeroUI / Luaward Select Popover entrance: subtle scale + directional slide (never squishes height)
-					local startY = openedUpward and 6 or -6
-					if ddAnimScale then
-						Creator.CancelSpring(ddAnimScale, "Scale")
-						ddAnimScale.Scale = 0.94
-						Creator.SpringValue(ddAnimScale, "Scale", 1, 5.0, 0.86)
-					end
+					-- fade in + a short slide away from the trigger, soft landing (no overshoot visible on text)
+					local Motion = Creator.PopupMotion
+					local startY = openedUpward and Motion.SlideIn or -Motion.SlideIn
+					dropdownHolderFrame.GroupTransparency = 1
+					Creator.SpringValue(dropdownHolderFrame, "GroupTransparency", 0, Motion.FadeInFreq, 1)
+					dropdownBorderStroke.Transparency = 1
+					Creator.SpringValue(dropdownBorderStroke, "Transparency", 0.18, Motion.FadeInFreq, 1)
 					setCardYOffset(startY)
-					Creator.SpringValue(dropdownHolderFrame, "CardY", 0, 5.0, 0.88, setCardYOffset, startY)
+					Creator.SpringValue(dropdownHolderFrame, "CardY", 0, Motion.EnterFreq, Motion.EnterDamp, setCardYOffset, startY)
+					setUnfold(0)
+					Creator.SpringValue(dropdownHolderFrame, "Unfold", 1, Motion.EnterFreq, 1, setUnfold, 0)
 					if dropdownShadow then
 						dropdownShadow.ImageTransparency = 1
-						Creator.SpringValue(dropdownShadow, "ImageTransparency", 0.52, 5.4, 1)
+						Creator.SpringValue(dropdownShadow, "ImageTransparency", 0.52, Motion.FadeInFreq, 1)
 					end
 				end
 			end
@@ -13133,14 +13445,14 @@ local moduleFunctions = {
 					dropdownHolderCanvas.Visible = false
 					return
 				end
+				local Motion = Creator.PopupMotion
 				if dropdownShadow then
-					Creator.SpringValue(dropdownShadow, "ImageTransparency", 1, 6.8, 1)
+					Creator.SpringValue(dropdownShadow, "ImageTransparency", 1, Motion.FadeOutFreq, 1)
 				end
-				if ddAnimScale then
-					Creator.SpringValue(ddAnimScale, "Scale", 0.95, 6.4, 1)
-				end
-				Creator.SpringValue(dropdownHolderFrame, "CardY", openedUpward and 4 or -4, 6.4, 1, setCardYOffset, ddCardYOffset)
-				task.delay(0.14, function()
+				Creator.SpringValue(dropdownHolderFrame, "GroupTransparency", 1, Motion.FadeOutFreq, 1)
+				Creator.SpringValue(dropdownBorderStroke, "Transparency", 1, Motion.FadeOutFreq, 1)
+				Creator.SpringValue(dropdownHolderFrame, "CardY", openedUpward and Motion.SlideOut or -Motion.SlideOut, Motion.ExitFreq, Motion.ExitDamp, setCardYOffset, ddCardYOffset)
+				task.delay(0.2, function()
 					if myTransition == ddTransitionId and not Dropdown.Opened and dropdownHolderCanvas and dropdownHolderCanvas.Parent then
 						dropdownHolderCanvas.Visible = false
 					end
@@ -21263,6 +21575,15 @@ local moduleFunctions = {
 				end
 			end
 
+			-- the palette slides in (never scales: its text would swim); whole pixels keep glyphs crisp
+			local palSlide = 0
+			local function setPaletteSlide(offset)
+				palSlide = offset
+				if modalHost then
+					modalHost.Position = UDim2.new(0.5, 0, 0.45, Creator.SnapPx(offset))
+				end
+			end
+
 			local function fadeStrokes(toHidden, instant)
 				if not modalCanvas then
 					return
@@ -21987,6 +22308,7 @@ local moduleFunctions = {
 					modalShadow.ImageTransparency = 0.48
 					animScale = 1
 					syncScale()
+					setPaletteSlide(0)
 					fadeStrokes(false, true)
 				else
 					spotlightBlur.Size = 0
@@ -21994,18 +22316,16 @@ local moduleFunctions = {
 					noiseScrim.ImageTransparency = 1
 					modalCanvas.GroupTransparency = 1
 					modalShadow.ImageTransparency = 1
-					animScale = 0.94
+					animScale = 1
 					syncScale()
+					setPaletteSlide(-Creator.PopupMotion.SlideIn * 2)
 					fadeStrokes(true, true)
 					Creator.SpringValue(spotlightBlur, "Size", 22, 8.5, 1)
 					Creator.SpringValue(backdrop, "BackgroundTransparency", 0.44, 9.5, 1)
 					Creator.SpringValue(noiseScrim, "ImageTransparency", 0.965, 9.5, 1)
 					Creator.SpringValue(modalCanvas, "GroupTransparency", 0, 9.5, 1)
 					Creator.SpringValue(modalShadow, "ImageTransparency", 0.48, 9.5, 1)
-					Creator.SpringValue(modalScale, "PalScale", 1, 9, 0.86, function(v)
-						animScale = v
-						syncScale()
-					end, animScale)
+					Creator.SpringValue(modalHost, "PalSlide", 0, Creator.PopupMotion.EnterFreq, Creator.PopupMotion.EnterDamp, setPaletteSlide, palSlide)
 					fadeStrokes(false, false)
 				end
 
@@ -22066,10 +22386,7 @@ local moduleFunctions = {
 				Creator.SpringValue(noiseScrim, "ImageTransparency", 1, 12, 1)
 				Creator.SpringValue(modalCanvas, "GroupTransparency", 1, 12, 1)
 				Creator.SpringValue(modalShadow, "ImageTransparency", 1, 12, 1)
-				Creator.SpringValue(modalScale, "PalScale", 0.94, 11, 1, function(v)
-					animScale = v
-					syncScale()
-				end, animScale)
+				Creator.SpringValue(modalHost, "PalSlide", -Creator.PopupMotion.SlideOut, Creator.PopupMotion.ExitFreq, Creator.PopupMotion.ExitDamp, setPaletteSlide, palSlide)
 				fadeStrokes(true, false)
 				task.delay(0.18, function()
 					if myId == transitionId and not Palette.Opened then
@@ -22130,6 +22447,7 @@ local moduleFunctions = {
 			local openConns = {}
 			local transitionId = 0
 			local animScale = 1
+			local menuX, menuY = 0, 0
 			local hoverY = 5
 			local hoverVisible = false
 
@@ -22143,6 +22461,13 @@ local moduleFunctions = {
 			local function syncScale()
 				if uiScale then
 					uiScale.Scale = Creator.DPIScale * animScale
+				end
+			end
+
+			-- the menu enters by sliding a few pixels (never by scaling: its text would swim); whole pixels keep glyphs crisp
+			local function setSlideY(offset)
+				if host then
+					host.Position = UDim2.fromOffset(menuX, menuY + Creator.SnapPx(offset))
 				end
 			end
 
@@ -22282,7 +22607,24 @@ local moduleFunctions = {
 				end
 
 				for i, item in ipairs(items) do
-					if item.Divider == true then
+					if item.Header == true then
+						New("TextLabel", {
+							Name = "Hdr_" .. tostring(i),
+							Text = tostring(item.Title or ""),
+							I18nSkip = true,
+							FontFace = Creator.Font(Enum.FontWeight.SemiBold),
+							TextSize = 11,
+							TextTransparency = 0.25,
+							TextXAlignment = Enum.TextXAlignment.Left,
+							TextTruncate = Enum.TextTruncate.AtEnd,
+							Size = UDim2.new(1, 0, 0, 24),
+							BackgroundTransparency = 1,
+							LayoutOrder = i,
+							ZIndex = 924,
+							Parent = listFrame,
+							ThemeTag = {TextColor3 = "SubText"}
+						}, {New("UIPadding", {PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 8)})})
+					elseif item.Divider == true then
 						New("Frame", {
 							Name = "Div_" .. tostring(i),
 							Size = UDim2.new(1, -8, 0, 1),
@@ -22295,6 +22637,7 @@ local moduleFunctions = {
 					else
 						local iconAsset = item.Icon and (Library:GetIcon(item.Icon) or (item.Icon:match("^rbxassetid://") and item.Icon)) or nil
 						local isDanger = item.Danger == true
+						local isActive = item.Active == true and not isDanger
 						local children = {
 							New("UICorner", {CornerRadius = UDim.new(0, 6)})
 						}
@@ -22307,7 +22650,7 @@ local moduleFunctions = {
 								BackgroundTransparency = 1,
 								ImageColor3 = isDanger and DANGER_RED or Color3.fromRGB(220, 224, 234),
 								ZIndex = 925,
-								ThemeTag = (not isDanger) and {ImageColor3 = "SubText"} or nil
+								ThemeTag = (not isDanger) and {ImageColor3 = isActive and "Accent" or "SubText"} or nil
 							}))
 						end
 						table.insert(children, New("TextLabel", {
@@ -22322,8 +22665,18 @@ local moduleFunctions = {
 							BackgroundTransparency = 1,
 							TextColor3 = isDanger and DANGER_RED or Color3.fromRGB(240, 240, 240),
 							ZIndex = 925,
-							ThemeTag = (not isDanger) and {TextColor3 = "Text"} or nil
+							ThemeTag = (not isDanger) and {TextColor3 = isActive and "Accent" or "Text"} or nil
 						}))
+						if isActive then
+							table.insert(children, New("Frame", {
+								Name = "ActiveDot",
+								AnchorPoint = Vector2.new(1, 0.5),
+								Position = UDim2.new(1, -9, 0.5, 0),
+								Size = UDim2.fromOffset(6, 6),
+								ZIndex = 925,
+								ThemeTag = {BackgroundColor3 = "Accent"}
+							}, {New("UICorner", {CornerRadius = UDim.new(1, 0)})}))
+						end
 						local btn = New(
 							"TextButton",
 							{
@@ -22370,6 +22723,7 @@ local moduleFunctions = {
 				local scaledW = 186 * Creator.DPIScale
 				local x = math.clamp(pos.X, 8, math.max(8, vp.X - scaledW - 8))
 				local y = math.clamp(pos.Y - insetY, 8, math.max(8, usableH - estH - 8))
+				menuX, menuY = x, y
 				host.Position = UDim2.fromOffset(x, y)
 				host.Visible = true
 
@@ -22383,15 +22737,14 @@ local moduleFunctions = {
 					canvas.GroupTransparency = 1
 					borderStroke.Transparency = 1
 					shadow.ImageTransparency = 1
-					animScale = 0.94
+					animScale = 1 -- never scaled: text would swim
 					syncScale()
-					Creator.SpringValue(canvas, "GroupTransparency", 0, 11, 1)
-					Creator.SpringValue(borderStroke, "Transparency", 0.34, 11, 1)
-					Creator.SpringValue(shadow, "ImageTransparency", 0.56, 11, 1)
-					Creator.SpringValue(uiScale, "CtxScale", 1, 11, 0.86, function(v)
-						animScale = v
-						syncScale()
-					end, animScale)
+					local Motion = Creator.PopupMotion
+					Creator.SpringValue(canvas, "GroupTransparency", 0, Motion.FadeInFreq, 1)
+					Creator.SpringValue(borderStroke, "Transparency", 0.34, Motion.FadeInFreq, 1)
+					Creator.SpringValue(shadow, "ImageTransparency", 0.56, Motion.FadeInFreq, 1)
+					setSlideY(-Motion.SlideIn)
+					Creator.SpringValue(host, "CtxSlide", 0, Motion.EnterFreq, Motion.EnterDamp, setSlideY, -Motion.SlideIn)
 				end
 
 				table.insert(openConns, Creator.AddSignal(UserInputService.InputBegan, function(input)
@@ -22966,15 +23319,11 @@ local moduleFunctions = {
 						pillCanvas.GroupTransparency = 1
 						pillStroke.Transparency = 1
 						pillShadow.ImageTransparency = 1
-						animScale = 0.88
+						animScale = 1 -- fade only: scaling the pill would make its text swim
 						syncScale()
 						Creator.SpringValue(pillCanvas, "GroupTransparency", 0, 8.5, 1)
 						Creator.SpringValue(pillStroke, "Transparency", 0.36, 8.5, 1)
 						Creator.SpringValue(pillShadow, "ImageTransparency", 0.58, 8.5, 1)
-						Creator.SpringValue(pillScale, "PillScale", 1, 7.5, 0.82, function(v)
-							animScale = v
-							syncScale()
-						end, animScale)
 					end
 				else
 					if instant or Creator.ReducedMotion then
@@ -22983,10 +23332,6 @@ local moduleFunctions = {
 						Creator.SpringValue(pillCanvas, "GroupTransparency", 1, 11, 1)
 						Creator.SpringValue(pillStroke, "Transparency", 1, 12, 1)
 						Creator.SpringValue(pillShadow, "ImageTransparency", 1, 11, 1)
-						Creator.SpringValue(pillScale, "PillScale", 0.88, 10, 1, function(v)
-							animScale = v
-							syncScale()
-						end, animScale)
 						task.delay(0.18, function()
 							if myId == transitionId and not Pill.Visible and host and host.Parent then
 								host.Visible = false
@@ -25173,14 +25518,14 @@ local moduleFunctions = {
 			local function setCardYOffset(y)
 				cardYOffset = y
 				if popupCard then
-					popupCard.Position = UDim2.new(0, 0, 1, y)
+					popupCard.Position = UDim2.new(0, 0, 1, Creator.SnapPx(y))
 				end
 			end
 
 			local function setSubmenuXOffset(x)
 				submenuXOffset = x
 				if submenuCard then
-					submenuCard.Position = UDim2.new(submenuOpenedLeft and 1 or 0, x, 0, 0)
+					submenuCard.Position = UDim2.new(submenuOpenedLeft and 1 or 0, Creator.SnapPx(x), 0, 0)
 				end
 			end
 
@@ -25203,9 +25548,10 @@ local moduleFunctions = {
 					submenuWrapper.Visible = false
 					return
 				end
-				Creator.SpringValue(submenuScale, "Scale", 0.95, 6.4, 1)
-				Creator.SpringValue(submenuShadow, "ImageTransparency", 1, 6.8, 1)
-				Creator.SpringValue(submenuCard, "SubX", submenuOpenedLeft and 5 or -5, 6.4, 1, setSubmenuXOffset, submenuXOffset)
+				local M = Creator.PopupMotion
+				Creator.FadeGroup(submenuCard, 1, M.FadeOutFreq, 0.18)
+				Creator.SpringValue(submenuShadow, "ImageTransparency", 1, M.FadeOutFreq, 1)
+				Creator.SpringValue(submenuCard, "SubX", submenuOpenedLeft and 5 or -5, M.ExitFreq, M.ExitDamp, setSubmenuXOffset, submenuXOffset)
 				task.delay(0.13, function()
 					if myGen == submenuAnimGen and not submenuOpened and submenuWrapper and submenuWrapper.Parent then
 						submenuWrapper.Visible = false
@@ -25287,7 +25633,7 @@ local moduleFunctions = {
 					New("UIPadding", {PaddingLeft = UDim.new(0, 6), PaddingRight = UDim.new(0, 6), PaddingTop = UDim.new(0, 1), PaddingBottom = UDim.new(0, 1)})
 				})
 
-				submenuCard = New("Frame", {
+				submenuCard = New("CanvasGroup", {
 					Name = "SubmenuCard",
 					AnchorPoint = Vector2.new(0, 0),
 					Position = UDim2.fromScale(0, 0),
@@ -25608,16 +25954,19 @@ local moduleFunctions = {
 
 				if Creator.ReducedMotion then
 					submenuScale.Scale = 1
+					Creator.FadeGroup(submenuCard, 0, nil, 0.18, true)
 					submenuShadow.ImageTransparency = 0.52
 					setSubmenuXOffset(0)
 				else
 					local startX = submenuOpenedLeft and 6 or -6
-					submenuScale.Scale = 0.94
+					local M = Creator.PopupMotion
+					submenuScale.Scale = 1 -- never scaled: the text would swim
+					Creator.FadeGroup(submenuCard, 1, nil, 0.18, true)
 					submenuShadow.ImageTransparency = 1
 					setSubmenuXOffset(startX)
-					Creator.SpringValue(submenuScale, "Scale", 1, 5.2, 0.86)
-					Creator.SpringValue(submenuShadow, "ImageTransparency", 0.52, 5.5, 1)
-					Creator.SpringValue(submenuCard, "SubX", 0, 5.2, 0.88, setSubmenuXOffset, startX)
+					Creator.FadeGroup(submenuCard, 0, M.FadeInFreq, 0.18)
+					Creator.SpringValue(submenuShadow, "ImageTransparency", 0.52, M.FadeInFreq, 1)
+					Creator.SpringValue(submenuCard, "SubX", 0, M.EnterFreq, M.EnterDamp, setSubmenuXOffset, startX)
 				end
 			end
 
@@ -26065,7 +26414,7 @@ local moduleFunctions = {
 				local totalH = HEADER_H + 5 + exactRowsH + 7
 
 				popupCard = New(
-					"Frame",
+					"CanvasGroup",
 					{
 						Name = "MenuCard",
 						AnchorPoint = Vector2.new(0, 1),
@@ -26131,16 +26480,19 @@ local moduleFunctions = {
 
 				if Creator.ReducedMotion then
 					popupScale.Scale = 1
+					Creator.FadeGroup(popupCard, 0, nil, 0.18, true)
 					popupShadow.ImageTransparency = 0.52
 					setCardYOffset(0)
 				else
-					-- Luaward HeroUI Popover top-start entrance: scale 0.93->1 + slide-in-from-bottom (+6->0)
-					popupScale.Scale = 0.93
+					-- fade + short slide up from the anchor. No UIScale: scaling a card full of text makes the glyphs swim.
+					local M = Creator.PopupMotion
+					popupScale.Scale = 1
+					Creator.FadeGroup(popupCard, 1, nil, 0.18, true)
 					popupShadow.ImageTransparency = 1
 					setCardYOffset(6)
-					Creator.SpringValue(popupScale, "Scale", 1, 5.0, 0.86)
-					Creator.SpringValue(popupShadow, "ImageTransparency", 0.52, 5.4, 1)
-					Creator.SpringValue(popupCard, "CardY", 0, 5.0, 0.88, setCardYOffset, 6)
+					Creator.FadeGroup(popupCard, 0, M.FadeInFreq, 0.18)
+					Creator.SpringValue(popupShadow, "ImageTransparency", 0.52, M.FadeInFreq, 1)
+					Creator.SpringValue(popupCard, "CardY", 0, M.EnterFreq, M.EnterDamp, setCardYOffset, 6)
 				end
 
 				disconnectInputConns()
@@ -26186,9 +26538,10 @@ local moduleFunctions = {
 				if Creator.ReducedMotion then
 					popupWrapper.Visible = false
 				else
-					Creator.SpringValue(popupScale, "Scale", 0.95, 6.4, 1)
-					Creator.SpringValue(popupShadow, "ImageTransparency", 1, 6.8, 1)
-					Creator.SpringValue(popupCard, "CardY", 4, 6.4, 1, setCardYOffset, cardYOffset)
+					local M = Creator.PopupMotion
+					Creator.FadeGroup(popupCard, 1, M.FadeOutFreq, 0.18)
+					Creator.SpringValue(popupShadow, "ImageTransparency", 1, M.FadeOutFreq, 1)
+					Creator.SpringValue(popupCard, "CardY", 4, M.ExitFreq, M.ExitDamp, setCardYOffset, cardYOffset)
 					task.delay(0.14, function()
 						if myGen == animGen and not Menu.Opened and popupWrapper and popupWrapper.Parent then
 							popupWrapper.Visible = false
@@ -26436,7 +26789,7 @@ local moduleFunctions = {
 			local function setCardYOffset(y)
 				cardYOffset = y
 				if modalCard then
-					modalCard.Position = UDim2.new(0.5, 0, 0.5, y)
+					modalCard.Position = UDim2.new(0.5, 0, 0.5, Creator.SnapPx(y))
 				end
 			end
 
@@ -27652,7 +28005,7 @@ local moduleFunctions = {
 				)
 
 				modalCard = New(
-					"Frame",
+					"CanvasGroup",
 					{
 						Name = "SettingsModalCard",
 						Size = UDim2.fromScale(1, 1),
@@ -27875,6 +28228,7 @@ local moduleFunctions = {
 					backdrop.BackgroundTransparency = 0.46
 					modalShadow.ImageTransparency = 0.44
 					modalScale.Scale = 1
+					Creator.FadeGroup(modalCard, 0, nil, 0.20, true)
 					setCardYOffset(0)
 					if blur then
 						blur.Enabled = true
@@ -27882,12 +28236,13 @@ local moduleFunctions = {
 					end
 				else
 					-- Luaward SplitModal / HeroUI Modal entrance (--lw-dur-dialog-in: 280ms)
-					modalScale.Scale = 0.95
+					modalScale.Scale = 1 -- never scaled: the text would swim
+					Creator.FadeGroup(modalCard, 1, nil, 0.20, true)
 					backdrop.BackgroundTransparency = 1
 					modalShadow.ImageTransparency = 1
 					setCardYOffset(12)
-					Creator.SpringValue(modalScale, "Scale", 1, 3.8, 0.88)
-					Creator.SpringValue(modalCard, "CardY", 0, 3.8, 0.90, setCardYOffset, 12)
+					Creator.FadeGroup(modalCard, 0, 6, 0.20)
+					Creator.SpringValue(modalCard, "CardY", 0, Creator.PopupMotion.EnterFreq - 0.8, Creator.PopupMotion.EnterDamp, setCardYOffset, 12)
 					Creator.SpringValue(backdrop, "BackgroundTransparency", 0.46, 4.4, 1)
 					Creator.SpringValue(modalShadow, "ImageTransparency", 0.44, 4.4, 1)
 					if blur then
@@ -27916,8 +28271,8 @@ local moduleFunctions = {
 					end
 				else
 					-- Faster exit per Luaward tokens.css (--lw-dur-dialog-out: 200ms)
-					Creator.SpringValue(modalScale, "Scale", 0.96, 5.4, 1)
-					Creator.SpringValue(modalCard, "CardY", 8, 5.4, 1, setCardYOffset, cardYOffset)
+					Creator.FadeGroup(modalCard, 1, 9, 0.20)
+					Creator.SpringValue(modalCard, "CardY", 8, Creator.PopupMotion.ExitFreq, Creator.PopupMotion.ExitDamp, setCardYOffset, cardYOffset)
 					Creator.SpringValue(backdrop, "BackgroundTransparency", 1, 5.8, 1)
 					Creator.SpringValue(modalShadow, "ImageTransparency", 1, 5.8, 1)
 					if blur then
@@ -27983,6 +28338,632 @@ local moduleFunctions = {
 
 			return Modal
 		end
+	end,
+	[94] = function()
+		local _maui, moduleScript, requireModule, _getfenv, _setfenv = moduleContext(94)
+		--[[
+			TabGroup: a collapsible group of sidebar tabs (nested sidebar menu).
+
+			local group = Window:AddTabGroup({Title = "Combat", Icon = "swords", Collapsed = false, Badge = "3"})
+			local aim = group:AddTab({Title = "Aim", Icon = "target"})   -- a normal Tab, drawn smaller inside the group's card
+
+			Look
+			  * the header is a section row: icon, bold title, optional badge, chevron; it gets a soft fill while the group is open and an
+			    accent icon + dot when the selected tab lives inside
+			  * children sit in a rounded card that grows with the animation; rows are 30 px with 12 px text (top level tabs stay 34 px / 13 px)
+			Behaviour
+			  * click the header (or group:Toggle()) folds / unfolds; the state is remembered per script (Workspace state)
+			  * card height, chevron, fade and the children's slide-in are springs; Creator.ReducedMotion makes everything instant
+			  * a folded group that holds the selected tab shows an accent dot and the sidebar selector rests on the header
+			  * sidebar search / focus mode keep only matching children and force the group open
+			  * icon-only rail: only the group icon is shown, with a small chevron; a click opens a flyout menu (the library's
+			    ContextMenu) with the group name and every child as icon + label, the selected one in the accent colour
+		]]
+		local Root = moduleScript.Parent.Parent
+		local Creator = requireModule(Root.Creator)
+		local New = Creator.New
+
+		local TabGroupModule = {Count = 0}
+
+		local HEADER_H = 34
+		local ROW_H, ROW_H_FLAT = 30, 34 -- nested row / row in the icon rail
+		local ROW_GAP = 3
+		local PANEL_PAD = 3
+		local BODY_GAP = 2
+		local PANEL_X = 6 -- the card is inset from the sidebar edge
+		local ROW_PAD_X = 4
+		local INDENT = PANEL_X + ROW_PAD_X
+		local CHEVRON_OPEN = 90
+		local PANEL_ALPHA = 0.93
+		local PANEL_STROKE_ALPHA = 0.82
+		local HEADER_OPEN_ALPHA = 0.955
+		local TAB_LABEL_X, TAB_LABEL_X_NOICON, TAB_ICON_X = 32, 12, 10
+		local NEST_LABEL_X, NEST_LABEL_X_NOICON, NEST_ICON_X = 29, 10, 10
+		local HEIGHT_FREQ, HEIGHT_DAMP = 4.6, 0.86
+		-- NOTE: Creator.SpringValue drops a spring whose key has no .Parent, so every spring below is keyed by a real Instance.
+
+		local function resolveIcon(Library, icon)
+			if type(icon) == "string" and icon ~= "" then
+				local resolved = Library:GetIcon(icon)
+				if resolved then
+					return resolved
+				end
+				if icon:match("^rbxassetid://") or icon:match("^https?://") or icon:match("^rbxasset://") then
+					return icon
+				end
+			end
+			return nil
+		end
+
+		function TabGroupModule.New(window, config, parent)
+			local Library = requireModule(Root)
+			if type(config) ~= "table" then
+				config = {Title = tostring(config)}
+			end
+			local title = tostring(config.Title or config.Name or "Group")
+			TabGroupModule.Count = TabGroupModule.Count + 1
+			local index = TabGroupModule.Count
+			local Group = {Type = "TabGroup", Name = title, Index = index, Tabs = {}, Window = window}
+			Group.Id = "group-" .. tostring(index) .. "-" .. title
+
+			-- persisted fold state wins over the script's default
+			local collapsed = config.Collapsed == true
+			local workspace = Library.Workspace
+			if workspace and type(workspace.GetGroupCollapsed) == "function" then
+				local saved = workspace:GetGroupCollapsed(Group.Id)
+				if saved ~= nil then
+					collapsed = saved
+				end
+			end
+			Group.Collapsed = collapsed
+			Group.Compact = window and window.SidebarCollapsed == true
+			Group.Filtered = false
+			Group.ForcedOpen = Group.Compact
+			Group.HasSelected = false
+
+			local icon = resolveIcon(Library, config.Icon) or resolveIcon(Library, "folder")
+			local chevronImage = Library:GetIcon("chevron-right") or ""
+
+			-- ---------------------------------------------------------------- header
+			local headerStroke = New(
+				"UIStroke",
+				{
+					Transparency = 1,
+					Thickness = 1,
+					ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+					ThemeTag = {Color = "InElementBorder"}
+				}
+			)
+			local iconLabel = New(
+				"ImageLabel",
+				{
+					Name = "GroupIcon",
+					AnchorPoint = Vector2.new(0, 0.5),
+					Position = UDim2.new(0, TAB_ICON_X, 0.5, 0),
+					Size = UDim2.fromOffset(16, 16),
+					BackgroundTransparency = 1,
+					Image = icon or "",
+					ImageTransparency = 0.05,
+					ThemeTag = {ImageColor3 = "SubText"}
+				}
+			)
+			local titleLabel = New(
+				"TextLabel",
+				{
+					Name = "GroupLabel",
+					AnchorPoint = Vector2.new(0, 0.5),
+					Position = UDim2.new(0, TAB_LABEL_X, 0.5, 0),
+					Size = UDim2.new(1, -(TAB_LABEL_X + 34), 1, 0),
+					Text = title,
+					RichText = true,
+					FontFace = Creator.Font(Enum.FontWeight.Bold, Enum.FontStyle.Normal),
+					TextSize = 13,
+					TextTransparency = 0.1,
+					TextXAlignment = "Left",
+					TextYAlignment = "Center",
+					TextTruncate = Enum.TextTruncate.AtEnd,
+					BackgroundTransparency = 1,
+					ThemeTag = {TextColor3 = "Text"}
+				}
+			)
+			local chevron = New(
+				"ImageLabel",
+				{
+					Name = "GroupChevron",
+					AnchorPoint = Vector2.new(0.5, 0.5),
+					Position = UDim2.new(1, -16, 0.5, 0),
+					Size = UDim2.fromOffset(14, 14),
+					Rotation = collapsed and 0 or CHEVRON_OPEN,
+					BackgroundTransparency = 1,
+					Image = chevronImage,
+					ImageTransparency = 0.1,
+					ThemeTag = {ImageColor3 = "SubText"}
+				}
+			)
+			local dot = New(
+				"Frame",
+				{
+					Name = "GroupDot",
+					AnchorPoint = Vector2.new(0.5, 0.5),
+					Position = UDim2.new(0, TAB_ICON_X + 17, 0.5, -7),
+					Size = UDim2.fromOffset(6, 6),
+					Visible = false,
+					ZIndex = 4,
+					ThemeTag = {BackgroundColor3 = "Accent"}
+				},
+				{New("UICorner", {CornerRadius = UDim.new(1, 0)})}
+			)
+			local badgeText = New(
+				"TextLabel",
+				{
+					Name = "BadgeLabel",
+					Text = "",
+					I18nSkip = true,
+					FontFace = Creator.Font(Enum.FontWeight.SemiBold),
+					TextSize = 10,
+					AutomaticSize = Enum.AutomaticSize.X,
+					Size = UDim2.new(0, 0, 1, 0),
+					BackgroundTransparency = 1
+				}
+			)
+			local badgePill = New(
+				"Frame",
+				{
+					Name = "GroupBadge",
+					AnchorPoint = Vector2.new(1, 0.5),
+					Position = UDim2.new(1, -32, 0.5, 0),
+					AutomaticSize = Enum.AutomaticSize.X,
+					Size = UDim2.fromOffset(0, 16),
+					BackgroundTransparency = 0.14,
+					Visible = false,
+					ZIndex = 3,
+					ThemeTag = {BackgroundColor3 = "Accent"}
+				},
+				{
+					New("UICorner", {CornerRadius = UDim.new(1, 0)}),
+					New("UIPadding", {PaddingLeft = UDim.new(0, 6), PaddingRight = UDim.new(0, 6)}),
+					badgeText
+				}
+			)
+			local badgeUsesAccent = true
+			Creator.AddSignal(badgePill:GetPropertyChangedSignal("BackgroundColor3"), function()
+				if badgeUsesAccent and badgePill.Visible then
+					badgeText.TextColor3 = Creator.AutoContrast(badgePill.BackgroundColor3)
+				end
+			end)
+			Group.Header = New(
+				"TextButton",
+				{
+					Name = "ATGGroupHeader_" .. tostring(index),
+					Size = UDim2.new(1, 0, 0, HEADER_H),
+					BackgroundTransparency = 1,
+					ClipsDescendants = true,
+					Text = "",
+					AutoButtonColor = false,
+					ThemeTag = {BackgroundColor3 = "Tab"}
+				},
+				{New("UICorner", {CornerRadius = UDim.new(0, 8)}), headerStroke, iconLabel, titleLabel, chevron, dot, badgePill}
+			)
+			Group.Icon, Group.Label, Group.Chevron = iconLabel, titleLabel, chevron
+
+			-- ---------------------------------------------------------------- card behind the children + the children
+			local panelStroke = New(
+				"UIStroke",
+				{
+					Transparency = PANEL_STROKE_ALPHA,
+					Thickness = 1,
+					ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+					ThemeTag = {Color = "InElementBorder"}
+				}
+			)
+			local panel = New(
+				"Frame",
+				{
+					Name = "GroupPanel",
+					Position = UDim2.fromOffset(PANEL_X, HEADER_H + BODY_GAP),
+					Size = UDim2.new(1, -PANEL_X, 0, 0),
+					BackgroundTransparency = PANEL_ALPHA,
+					BorderSizePixel = 0,
+					Visible = not Group.Compact,
+					ThemeTag = {BackgroundColor3 = "Tab"}
+				},
+				{New("UICorner", {CornerRadius = UDim.new(0, 9)}), panelStroke}
+			)
+			local bodyPadding = New(
+				"UIPadding",
+				{
+					PaddingLeft = UDim.new(0, Group.Compact and 0 or ROW_PAD_X),
+					PaddingRight = UDim.new(0, Group.Compact and 0 or ROW_PAD_X),
+					PaddingTop = UDim.new(0, PANEL_PAD),
+					PaddingBottom = UDim.new(0, PANEL_PAD)
+				}
+			)
+			Group.Body = New(
+				"Frame",
+				{
+					Name = "GroupBody",
+					Position = UDim2.fromOffset(Group.Compact and 0 or PANEL_X, HEADER_H + BODY_GAP),
+					Size = UDim2.new(1, Group.Compact and 0 or -PANEL_X, 0, 0),
+					AutomaticSize = Enum.AutomaticSize.Y,
+					BackgroundTransparency = 1
+				},
+				{New("UIListLayout", {Padding = UDim.new(0, ROW_GAP), SortOrder = Enum.SortOrder.LayoutOrder}), bodyPadding}
+			)
+			Group.Root = New(
+				"Frame",
+				{
+					Name = "ATGTabGroup_" .. tostring(index),
+					Size = UDim2.new(1, 0, 0, HEADER_H),
+					BackgroundTransparency = 1,
+					ClipsDescendants = true,
+					LayoutOrder = index,
+					Parent = parent
+				},
+				{Group.Header, panel, Group.Body}
+			)
+			Group.Panel = panel
+			Group.Indent = 0
+			Group.Frame = Group.Header -- lets Window:HoverTab treat the header like a tab row
+			Group._height = HEADER_H
+			Group.Motor, Group.SetTransparency = Creator.SpringMotor(1, Group.Header, "BackgroundTransparency")
+
+			-- ---------------------------------------------------------------- geometry
+			local function rowHeight()
+				return Group.Compact and ROW_H_FLAT or ROW_H
+			end
+			local function visibleCount()
+				local count = 0
+				for _, tab in ipairs(Group.Tabs) do
+					if tab.Frame and tab.Frame.Visible then
+						count = count + 1
+					end
+				end
+				return count
+			end
+			local function bodyHeight()
+				local count = visibleCount()
+				if count == 0 then
+					return 0
+				end
+				local pad = Group.Compact and 0 or PANEL_PAD * 2
+				local gap = Group.Compact and 4 or ROW_GAP
+				return count * rowHeight() + (count - 1) * gap + pad
+			end
+			local function setHeight(height)
+				Group._height = height
+				Group.Root.Size = UDim2.new(1, 0, 0, math.max(HEADER_H, height))
+				panel.Size = UDim2.new(1, -PANEL_X, 0, math.max(0, height - HEADER_H - BODY_GAP))
+			end
+
+			function Group.IsOpen(_self)
+				-- the icon rail never shows a body (the flyout does); search / focus can still force a group open
+				return Group.ForcedOpen or ((not Group.Collapsed) and not Group.Compact)
+			end
+
+			-- nested rows are smaller than top level tabs (hierarchy); the icon rail keeps the normal size
+			function Group.StyleTab(_self, tab)
+				if not tab or not tab.Frame then
+					return
+				end
+				local nested = not Group.Compact
+				tab.RowHeight = nested and ROW_H or ROW_H_FLAT
+				tab.Frame.Size = UDim2.new(1, 0, 0, tab.RowHeight)
+				tab._labelX = nested and (tab.HasIcon and NEST_LABEL_X or NEST_LABEL_X_NOICON) or (tab.HasIcon and TAB_LABEL_X or TAB_LABEL_X_NOICON)
+				tab._iconX = nested and NEST_ICON_X or TAB_ICON_X
+				if tab.Label then
+					tab.Label.TextSize = nested and 12 or 13
+					tab.Label.Position = UDim2.new(0, tab._labelX, 0.5, 0)
+				end
+				if tab.IconObject and tab.HasIcon and not Group.Compact then
+					tab.IconObject.Size = UDim2.fromOffset(14, 14)
+					tab.IconObject.Position = UDim2.new(0, tab._iconX, 0.5, 0)
+				elseif tab.IconObject and tab.HasIcon then
+					tab.IconObject.Size = UDim2.fromOffset(16, 16) -- Tab.SetCollapsed centres it
+				end
+			end
+
+			-- children fade + slide in one after the other (never in the icon rail)
+			local function setSlide(tab, offset)
+				if not tab.Label or Group.Compact then
+					return
+				end
+				tab.Label.Position = UDim2.new(0, (tab._labelX or TAB_LABEL_X) + offset, 0.5, 0)
+				if tab.IconObject and tab.HasIcon then
+					tab.IconObject.Position = UDim2.new(0, (tab._iconX or TAB_ICON_X) + offset, 0.5, 0)
+				end
+			end
+			local function restoreChildren()
+				Group._anim = (Group._anim or 0) + 1
+				for _, tab in ipairs(Group.Tabs) do
+					Creator.CancelSpring(tab.Frame, "NestSlide")
+					if tab.Label then
+						Creator.CancelSpring(tab.Label, "TextTransparency")
+						tab.Label.TextTransparency = tab.Selected and 0 or 0.08
+					end
+					if tab.IconObject then
+						Creator.CancelSpring(tab.IconObject, "ImageTransparency")
+						tab.IconObject.ImageTransparency = tab.Selected and 0 or 0.04
+					end
+					setSlide(tab, 0)
+				end
+			end
+			local function staggerChildrenIn()
+				restoreChildren()
+				if Creator.ReducedMotion or Group.Compact then
+					return
+				end
+				local revision = Group._anim
+				local order = 0
+				for _, tab in ipairs(Group.Tabs) do
+					if tab.Label and tab.Frame and tab.Frame.Visible then
+						order = order + 1
+						tab.Label.TextTransparency = 1
+						if tab.IconObject then
+							tab.IconObject.ImageTransparency = 1
+						end
+						setSlide(tab, -12)
+						task.delay(0.05 + (order - 1) * 0.04, function()
+							if revision ~= Group._anim then
+								return
+							end
+							Creator.SpringValue(tab.Label, "TextTransparency", tab.Selected and 0 or 0.08, 8, 1)
+							if tab.IconObject then
+								Creator.SpringValue(tab.IconObject, "ImageTransparency", tab.Selected and 0 or 0.04, 8, 1)
+							end
+							Creator.SpringValue(tab.Frame, "NestSlide", 0, 7.5, 0.9, function(value)
+								setSlide(tab, value)
+							end, -12)
+						end)
+					end
+				end
+			end
+
+			-- ---------------------------------------------------------------- state
+			local function headerAlpha(hovered)
+				if hovered then
+					return 0.92
+				end
+				return (Group:IsOpen() and not Group.Compact) and HEADER_OPEN_ALPHA or 1
+			end
+
+			function Group.UpdateSelection(_self)
+				local has = false
+				for _, tab in ipairs(Group.Tabs) do
+					if tab.Selected then
+						has = true
+						break
+					end
+				end
+				Group.HasSelected = has
+				Creator.OverrideTag(iconLabel, {ImageColor3 = has and "Accent" or "SubText"})
+				Creator.SpringValue(titleLabel, "TextTransparency", has and 0 or 0.1, 10, 1)
+				dot.Visible = has and not Group:IsOpen()
+			end
+
+			-- animated = true springs the card height / chevron / fades, false snaps
+			function Group.Apply(_self, animated, withChildren)
+				local open = Group:IsOpen()
+				local target = HEADER_H
+				if open then
+					local body = bodyHeight()
+					target = body > 0 and (HEADER_H + BODY_GAP + body) or HEADER_H
+				end
+				local rotation = (open and not Group.Compact) and CHEVRON_OPEN or 0
+				local panelAlpha = (open and not Group.Compact) and PANEL_ALPHA or 1
+				local strokeAlpha = (open and not Group.Compact) and PANEL_STROKE_ALPHA or 1
+				if animated and not Creator.ReducedMotion then
+					Creator.SpringValue(Group.Root, "GroupHeight", target, HEIGHT_FREQ, HEIGHT_DAMP, setHeight, Group._height)
+					Creator.SpringValue(chevron, "Rotation", rotation, 6.5, 0.8)
+					Creator.SpringValue(panel, "BackgroundTransparency", panelAlpha, 7, 1)
+					Creator.SpringValue(panelStroke, "Transparency", strokeAlpha, 7, 1)
+					if withChildren and open then
+						staggerChildrenIn()
+					end
+				else
+					Creator.CancelSpring(Group.Root, "GroupHeight")
+					Creator.CancelSpring(chevron, "Rotation")
+					Creator.CancelSpring(panel, "BackgroundTransparency")
+					Creator.CancelSpring(panelStroke, "Transparency")
+					setHeight(target)
+					chevron.Rotation = rotation
+					panel.BackgroundTransparency = panelAlpha
+					panelStroke.Transparency = strokeAlpha
+					restoreChildren()
+				end
+				Group.SetTransparency(headerAlpha(false))
+				dot.Visible = Group.HasSelected and not open
+				if window and type(window.RefreshSelector) == "function" then
+					window:RefreshSelector(animated)
+				end
+			end
+
+			function Group.SetCollapsed(_self, value, instant)
+				value = value == true
+				local changed = value ~= Group.Collapsed
+				Group.Collapsed = value
+				local workspaceState = Library.Workspace
+				if changed and workspaceState and type(workspaceState.SetGroupCollapsed) == "function" then
+					workspaceState:SetGroupCollapsed(Group.Id, value)
+				end
+				if changed and not value and window and window.TabGroupAccordion == true then
+					for _, other in ipairs(window.TabGroups or {}) do
+						if other ~= Group and not other.Collapsed then
+							other:SetCollapsed(true, instant)
+						end
+					end
+				end
+				Group:Apply(not instant, changed and not value)
+				Group:UpdateSelection()
+			end
+			function Group.Toggle(_self, instant)
+				Group:SetCollapsed(not Group.Collapsed, instant)
+			end
+			function Group.Expand(_self, instant)
+				Group:SetCollapsed(false, instant)
+			end
+			function Group.Collapse(_self, instant)
+				Group:SetCollapsed(true, instant)
+			end
+
+			function Group.SetTitle(_self, newTitle)
+				Group.Name = tostring(newTitle)
+				titleLabel.Text = Group.Name
+				if TranslationSystem then
+					TranslationSystem:Register(titleLabel, Group.Name, "Text")
+				end
+			end
+			function Group.SetBadge(_self, text, color)
+				if text == nil or text == "" then
+					badgePill.Visible = false
+					return
+				end
+				badgeText.Text = tostring(text)
+				if typeof(color) == "Color3" then
+					badgeUsesAccent = false
+					Creator.OverrideTag(badgePill, {})
+					badgePill.BackgroundColor3 = color
+					badgeText.TextColor3 = Creator.AutoContrast(color)
+				else
+					badgeUsesAccent = true
+					Creator.OverrideTag(badgePill, {BackgroundColor3 = "Accent"})
+					badgeText.TextColor3 = Creator.AutoContrast(Creator.GetThemeProperty("Accent"))
+				end
+				badgePill.Visible = not Group.Compact
+			end
+
+			-- the icon rail: header is just the icon, children are a flat list of full size rows
+			function Group.SetCompact(_self, compact)
+				compact = compact == true
+				Group.Compact = compact
+				Group.ForcedOpen = Group.Filtered
+				titleLabel.Visible = not compact
+				panel.Visible = not compact
+				if compact then
+					chevron.Size = UDim2.fromOffset(9, 9)
+					chevron.Position = UDim2.new(1, -7, 0.5, 0)
+					chevron.ImageTransparency = 0.45
+				else
+					chevron.Size = UDim2.fromOffset(14, 14)
+					chevron.Position = UDim2.new(1, -16, 0.5, 0)
+					chevron.ImageTransparency = 0.1
+				end
+				badgePill.Visible = badgePill.Visible and not compact
+				bodyPadding.PaddingLeft = UDim.new(0, compact and 0 or ROW_PAD_X)
+				bodyPadding.PaddingRight = UDim.new(0, compact and 0 or ROW_PAD_X)
+				bodyPadding.PaddingTop = UDim.new(0, compact and 0 or PANEL_PAD)
+				bodyPadding.PaddingBottom = UDim.new(0, compact and 0 or PANEL_PAD)
+				Group.Body.Position = UDim2.fromOffset(compact and 0 or PANEL_X, HEADER_H + BODY_GAP)
+				Group.Body.Size = UDim2.new(1, compact and 0 or -PANEL_X, 0, 0)
+				Group.Body:FindFirstChildOfClass("UIListLayout").Padding = UDim.new(0, compact and 4 or ROW_GAP)
+				if compact then
+					iconLabel.AnchorPoint = Vector2.new(0.5, 0.5)
+					iconLabel.Position = UDim2.fromScale(0.5, 0.5)
+					dot.Position = UDim2.new(0.5, 8, 0.5, -7)
+				else
+					iconLabel.AnchorPoint = Vector2.new(0, 0.5)
+					iconLabel.Position = UDim2.new(0, TAB_ICON_X, 0.5, 0)
+					dot.Position = UDim2.new(0, TAB_ICON_X + 17, 0.5, -7)
+				end
+				for _, tab in ipairs(Group.Tabs) do
+					Group:StyleTab(tab)
+				end
+				Group:Apply(false)
+				Group:UpdateSelection()
+			end
+
+			-- search / focus filter: only matching children stay, the group is forced open and hidden when nothing matches
+			function Group.SyncFilter(_self, filterActive)
+				Group.Filtered = filterActive == true
+				Group.ForcedOpen = Group.Filtered
+				Group.Root.Visible = (not Group.Filtered) or visibleCount() > 0
+				Group:Apply(false)
+				Group:UpdateSelection()
+			end
+
+			-- a tab was added / its visibility changed
+			function Group.Refresh(_self, animated)
+				Group:Apply(animated == true)
+			end
+			function Group.AddTab(_self, tabConfig)
+				tabConfig = type(tabConfig) == "table" and tabConfig or {Title = tostring(tabConfig)}
+				tabConfig.Group = Group
+				return window:AddTab(tabConfig)
+			end
+			-- icon rail: the children as a flyout menu next to the header
+			function Group.OpenFlyout(_self)
+				local items = {{Title = titleLabel.Text, Header = true}}
+				for _, tab in ipairs(Group.Tabs) do
+					local image = tab.IconObject and tab.HasIcon and tab.IconObject.Image or nil
+					table.insert(items, {
+						Title = (tab.Label and tab.Label.Text) or tab.OriginalName or tab.Name,
+						Icon = (type(image) == "string" and image ~= "") and image or nil,
+						Active = tab.Selected == true,
+						Callback = function()
+							if type(tab.Select) == "function" then
+								tab.Select()
+							end
+						end
+					})
+				end
+				local position, size = Group.Header.AbsolutePosition, Group.Header.AbsoluteSize
+				Library:OpenContextMenu(items, Vector2.new(position.X + size.X + 6, position.Y + Creator.GetGuiInsetY() - 4))
+			end
+			function Group.Destroy(_self)
+				for _, tab in ipairs(Group.Tabs) do
+					Creator.CancelSpring(tab.Frame, "NestSlide")
+				end
+				Creator.CancelSpring(Group.Root, "GroupHeight")
+				Creator.CancelSpring(chevron, "Rotation")
+				if Group.Root then
+					Group.Root:Destroy()
+				end
+			end
+
+			-- ---------------------------------------------------------------- interaction
+			Creator.AddSignal(Group.Header.MouseEnter, function()
+				if window and type(window.HoverTab) == "function" then
+					window:HoverTab(Group)
+				end
+				Group.SetTransparency(headerAlpha(true))
+			end)
+			Creator.AddSignal(Group.Header.MouseLeave, function()
+				if window and type(window.UnhoverTab) == "function" then
+					window:UnhoverTab(Group)
+				end
+				Group.SetTransparency(headerAlpha(false))
+			end)
+			Creator.AddSignal(Group.Header.MouseButton1Down, function()
+				Group.SetTransparency(0.88)
+			end)
+			Creator.AddSignal(Group.Header.MouseButton1Up, function()
+				Group.SetTransparency(headerAlpha(true))
+			end)
+			Creator.AddSignal(Group.Header.MouseButton1Click, function()
+				if Group.Compact then
+					Group:OpenFlyout()
+					return
+				end
+				if Group.Filtered then
+					return -- search keeps the group open
+				end
+				Group:Toggle()
+			end)
+
+			setHeight(HEADER_H)
+			panel.BackgroundTransparency = (Group:IsOpen() and not Group.Compact) and PANEL_ALPHA or 1
+			panelStroke.Transparency = (Group:IsOpen() and not Group.Compact) and PANEL_STROKE_ALPHA or 1
+			if Group.Compact then
+				Group:SetCompact(true)
+			end
+			if config.Badge ~= nil then
+				Group:SetBadge(config.Badge, config.BadgeColor)
+			end
+			return Group
+		end
+
+		TabGroupModule.HEADER_H = HEADER_H
+		TabGroupModule.INDENT = INDENT
+		return TabGroupModule
 	end
 }
 do
