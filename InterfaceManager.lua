@@ -22,8 +22,12 @@
 
       InterfaceManager:BuildInterfaceSection(Tabs.Settings, {
           ScriptId = "atg.magic-loot",
-          SourceLocale = "en"
+          SourceLocale = "en",
+          AntiAFK = {Default = true}
       })
+
+    AntiAFK is opt-in. The toggle retains the legacy AntiAFKToggle ID so
+    SaveManager can restore existing per-script profiles after migration.
 ]]
 local HttpService = game:GetService("HttpService")
 
@@ -570,6 +574,9 @@ do
     end
 
     function InterfaceManager:SetLibrary(library)
+        if self.Library and self.Library ~= library and type(self._AntiAFKRelease) == "function" then
+            self._AntiAFKRelease()
+        end
         self.Library = library
         return self
     end
@@ -761,6 +768,10 @@ do
         self:LoadSettings()
 
         local library = self.Library
+        if opts.AntiAFK ~= nil then
+            local control, err = self:AttachAntiAFK(tab, opts.AntiAFK)
+            if not control and err then safeNotify(library, "Anti-AFK", err) end
+        end
         local settings = self.Settings
         local settingsModal = type(library.SettingsModal) == "table" and library.SettingsModal or nil
         local hasModalPages = settingsModal ~= nil
@@ -1984,6 +1995,257 @@ do
         opts.InModal = true
         opts.UseTab = false
         return self:BuildInterfaceSection(nil, opts)
+    end
+end
+
+-- Optional client utility. Loading Acryven or InterfaceManager alone never sends input.
+do
+    local REGISTRY_KEY = "__AcryvenAntiAFK_v1"
+    local localRegistryHost = {}
+
+    local function registryHost()
+        local ok, environment = pcall(function()
+            if type(getgenv) == "function" then return getgenv() end
+        end)
+        if ok and type(environment) == "table" then return environment end
+        if type(shared) == "table" then return shared end
+        return localRegistryHost
+    end
+
+    local function getRegistry()
+        local host = registryHost()
+        local existing = host[REGISTRY_KEY]
+        if type(existing) == "table" and existing.Version == 1 then return existing end
+
+        local registry = {
+            Version = 1, Owners = {}, Active = false, Generation = 0,
+            LastInputAt = 0, LastPulseAt = nil, Provider = nil, LastError = nil,
+            IdleConnection = nil, BeganConnection = nil, ChangedConnection = nil,
+            TimerThread = nil,
+            VirtualUser = nil, VirtualInputManager = nil,
+        }
+
+        function registry:HasOwners()
+            local any = false
+            for lease, owner in pairs(self.Owners) do
+                if owner.isAlive and not owner.isAlive() then
+                    self.Owners[lease] = nil
+                else
+                    any = true
+                end
+            end
+            return any
+        end
+
+        function registry:Stop()
+            self.Active = false
+            self.Generation = self.Generation + 1
+            local timer = self.TimerThread
+            self.TimerThread = nil
+            if timer and type(task.cancel) == "function" then pcall(task.cancel, timer) end
+            for _, key in ipairs({"IdleConnection", "BeganConnection", "ChangedConnection"}) do
+                local connection = self[key]
+                if connection then pcall(connection.Disconnect, connection) end
+                self[key] = nil
+            end
+        end
+
+        function registry:Fail(message)
+            self.LastError = tostring(message)
+            local owners = {}
+            for lease, owner in pairs(self.Owners) do
+                owners[#owners + 1] = owner
+                self.Owners[lease] = nil
+            end
+            self:Stop()
+            warn("[Acryven Anti-AFK] " .. self.LastError)
+            for _, owner in ipairs(owners) do
+                if owner.onFailure then pcall(owner.onFailure, self.LastError) end
+            end
+        end
+
+        function registry:Pulse()
+            if not self.Active then return false end
+            local position = Vector2.new(0, 0)
+            local camera = workspace.CurrentCamera
+            local cameraFrame = camera and camera.CFrame or CFrame.new()
+
+            local vuOk, vuError = pcall(function()
+                if not self.VirtualUser then self.VirtualUser = game:GetService("VirtualUser") end
+                self.VirtualUser:CaptureController()
+                self.VirtualUser:ClickButton2(position, cameraFrame)
+            end)
+            if vuOk then
+                self.Provider, self.LastPulseAt = "VirtualUser", os.clock()
+                return true
+            end
+
+            local vimOk, vimError = pcall(function()
+                if not self.VirtualInputManager then self.VirtualInputManager = game:GetService("VirtualInputManager") end
+                local downOk, downError = pcall(function()
+                    self.VirtualInputManager:SendMouseButtonEvent(0, 0, 1, true, game, 0)
+                end)
+                local upOk, upError = pcall(function()
+                    self.VirtualInputManager:SendMouseButtonEvent(0, 0, 1, false, game, 0)
+                end)
+                if not upOk and downOk then
+                    upOk, upError = pcall(function()
+                        self.VirtualInputManager:SendMouseButtonEvent(0, 0, 1, false, game, 0)
+                    end)
+                end
+                if not downOk then error(downError) end
+                if not upOk then error(upError) end
+            end)
+            if vimOk then
+                self.Provider, self.LastPulseAt = "VirtualInputManager", os.clock()
+                return true
+            end
+
+            self:Fail(tostring(vuError) .. " / " .. tostring(vimError))
+            return false
+        end
+
+        function registry:Schedule(token)
+            local timer
+            timer = task.delay(240, function()
+                if self.TimerThread == timer then self.TimerThread = nil end
+                if not self.Active or token ~= self.Generation then return end
+                if not self:HasOwners() then self:Stop(); return end
+                if os.clock() - self.LastInputAt >= 120 then self:Pulse() end
+                if self.Active and token == self.Generation then self:Schedule(token) end
+            end)
+            self.TimerThread = timer
+        end
+
+        function registry:Start()
+            if self.Active then return true end
+            local playerOk, player = pcall(function() return game:GetService("Players").LocalPlayer end)
+            if not playerOk or not player then return false, "LocalPlayer unavailable" end
+            local vuOk, vu = pcall(function() return game:GetService("VirtualUser") end)
+            local vimOk, vim = pcall(function() return game:GetService("VirtualInputManager") end)
+            self.VirtualUser = vuOk and vu or nil
+            self.VirtualInputManager = vimOk and vim or nil
+            if not self.VirtualUser and not self.VirtualInputManager then
+                return false, "No simulated input service is available"
+            end
+
+            self.Active = true
+            self.Generation = self.Generation + 1
+            self.LastInputAt = os.clock()
+            self.LastPulseAt, self.Provider, self.LastError = nil, nil, nil
+            local inputOk, input = pcall(function() return game:GetService("UserInputService") end)
+            if inputOk and input then
+                local beganOk, began = pcall(function()
+                    return input.InputBegan:Connect(function() self.LastInputAt = os.clock() end)
+                end)
+                if beganOk then self.BeganConnection = began end
+                local changedOk, changed = pcall(function()
+                    return input.InputChanged:Connect(function() self.LastInputAt = os.clock() end)
+                end)
+                if changedOk then self.ChangedConnection = changed end
+            end
+            local idleOk, idle = pcall(function()
+                return player.Idled:Connect(function() self:Pulse() end)
+            end)
+            if idleOk then self.IdleConnection = idle end
+            self:Schedule(self.Generation)
+            return true
+        end
+
+        function registry:Acquire(lease, owner)
+            self.Owners[lease] = owner
+            local ok, err = self:Start()
+            if not ok then self.Owners[lease] = nil end
+            return ok, err
+        end
+
+        function registry:Release(lease)
+            self.Owners[lease] = nil
+            if self.Active and not self:HasOwners() then self:Stop() end
+        end
+
+        host[REGISTRY_KEY] = registry
+        return registry
+    end
+
+    function InterfaceManager:AttachAntiAFK(tab, options)
+        assert(self.Library, "Must set InterfaceManager.Library")
+        if self._AntiAFKControl then return self._AntiAFKControl end
+        if type(options) ~= "table" or type(options.Default) ~= "boolean" then
+            return nil, "AntiAFK.Default must be a boolean"
+        end
+
+        local library = self.Library
+        if library.Options and library.Options.AntiAFKToggle then
+            return nil, "AntiAFKToggle already exists; remove the script-local control first"
+        end
+        local target = tab
+        if not target and library.SettingsModal and type(library.SettingsModal.GetPageContainer) == "function" then
+            target = library.SettingsModal:GetPageContainer("Controls")
+        end
+        if not target or type(target.AddSection) ~= "function" then
+            return nil, "Settings tab or Controls page unavailable"
+        end
+
+        local registry = getRegistry()
+        local lease = {}
+        local section = target:AddSection("[ ⏱️ ] Session")
+        local toggle = section:AddToggle("AntiAFKToggle", {
+            Title = "Anti-AFK", Description = "Prevent idle disconnect", Default = options.Default,
+        })
+        -- SettingsModal marks page controls internal; this ID must remain in
+        -- Library.Options so SaveManager can load the script's existing profile.
+        if type(library.Options) == "table" then library.Options.AntiAFKToggle = toggle end
+        self._AntiAFKControl = toggle
+        self._AntiAFKLease = lease
+        local function release()
+            registry:Release(lease)
+            if self._AntiAFKLease == lease then
+                if toggle.Value and not library.Unloaded then
+                    pcall(toggle.SetValue, toggle, false, true, true)
+                end
+                self._AntiAFKControl = nil
+                self._AntiAFKLease = nil
+                self._AntiAFKRelease = nil
+            end
+        end
+        self._AntiAFKRelease = release
+
+        local function onFailure(message)
+            if toggle.Value then toggle:SetValue(false) end
+            if not library.Unloaded and type(library.Notify) == "function" then
+                pcall(library.Notify, library, {
+                    Title = "Anti-AFK Stopped", Content = tostring(message), Duration = 8,
+                })
+            end
+        end
+        toggle:OnChanged(function(enabled)
+            if enabled then
+                local ok, err = registry:Acquire(lease, {
+                    onFailure = onFailure, isAlive = function() return not library.Unloaded end,
+                })
+                if not ok then onFailure(err) end
+            else
+                registry:Release(lease)
+            end
+        end)
+        if library.OnUnload and type(library.OnUnload.Connect) == "function" then
+            library.OnUnload:Connect(release)
+        end
+        return toggle
+    end
+
+    function InterfaceManager:GetAntiAFKStatus()
+        local registry = getRegistry()
+        return {
+            Active = registry.Active == true,
+            Requested = self._AntiAFKControl and self._AntiAFKControl.Value == true or false,
+            LeaseHeld = self._AntiAFKLease ~= nil and registry.Owners[self._AntiAFKLease] ~= nil,
+            Provider = registry.Provider,
+            LastPulseAt = registry.LastPulseAt,
+            LastInputAt = registry.LastInputAt,
+            LastError = registry.LastError,
+        }
     end
 end
 
