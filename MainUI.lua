@@ -3113,7 +3113,8 @@ local moduleTree, moduleContext = {
 					{81, "ModuleScript", {"TagInput"}},
 					{90, "ModuleScript", {"Skeleton"}},
 					{91, "ModuleScript", {"Spinner"}},
-					{95, "ModuleScript", {"FeaturePreview"}}
+					{95, "ModuleScript", {"FeaturePreview"}},
+					{96, "ModuleScript", {"InputSelect"}}
 				}
 			},
 			{
@@ -29139,6 +29140,262 @@ local moduleFunctions = {
 			end
 
 			return Preview
+		end
+
+		return Element
+	end,
+	[96] = function()
+		local _maui, moduleScript, requireModule, _getfenv, _setfenv = moduleContext(96)
+		local Root = moduleScript.Parent.Parent
+		local Creator = requireModule(Root.Creator)
+		local New, AddSignal, Components, Element = Creator.New, Creator.AddSignal, Root.Components, {}
+		Element.__index = Element
+		Element.__type = "InputSelect"
+
+		local function finite(value)
+			return type(value) == "number" and value == value and math.abs(value) < math.huge
+		end
+
+		function Element.New(parent, idx, config)
+			if type(idx) == "table" and config == nil then
+				config, idx = idx, nil
+			end
+			assert(config and config.Title, "InputSelect - Missing Title.")
+			assert(type(config.Units) == "table" and #config.Units > 0, "InputSelect - Units must be a non-empty array.")
+
+			local Library = parent.Library
+			if type(idx) == "string" then
+				assert(Library.Options[idx .. "__Amount"] == nil and Library.Options[idx .. "__Unit"] == nil,
+					"InputSelect - Generated option ID already exists.")
+			end
+			local units, unitById = {}, {}
+			for _, candidate in ipairs(config.Units) do
+				assert(type(candidate) == "table", "InputSelect - Each unit needs Id and Multiplier.")
+				local id, multiplier = candidate.Id, candidate.Multiplier
+				assert(type(id) == "string" and id ~= "" and not unitById[id], "InputSelect - Unit Id must be unique and non-empty.")
+				assert(finite(multiplier) and multiplier > 0, "InputSelect - Unit Multiplier must be positive and finite.")
+				local unit = {Id = id, Label = tostring(candidate.Label or id), Multiplier = multiplier}
+				units[#units + 1] = unit
+				unitById[id] = unit
+			end
+
+			local minAmount = config.Min == nil and 0 or tonumber(config.Min)
+			local maxAmount = config.Max == nil and math.huge or tonumber(config.Max)
+			assert(finite(minAmount) and maxAmount and maxAmount >= minAmount, "InputSelect - Invalid Min or Max.")
+			local default = type(config.Default) == "table" and config.Default or {}
+			local defaultAmount = default.Amount == nil and minAmount or tonumber(default.Amount)
+			local defaultUnit = default.Unit or units[1].Id
+			assert(finite(defaultAmount) and defaultAmount >= minAmount and defaultAmount <= maxAmount, "InputSelect - Invalid default Amount.")
+			assert(unitById[defaultUnit], "InputSelect - Unknown default Unit.")
+			assert(finite(defaultAmount * unitById[defaultUnit].Multiplier), "InputSelect - Default Number exceeds finite range.")
+
+			local InputSelect = {
+				Type = "InputSelect",
+				Units = units,
+				Min = minAmount,
+				Max = maxAmount,
+				Default = {Amount = defaultAmount, Unit = defaultUnit},
+				Callback = config.Callback or function() end,
+				Value = {Amount = defaultAmount, Unit = defaultUnit, Number = defaultAmount * unitById[defaultUnit].Multiplier}
+			}
+
+			local card = requireModule(Components.Element)(config.Title, config.Description, parent.Container, false)
+			InputSelect.Frame = card.Frame
+			InputSelect.SetTitle = card.SetTitle
+			InputSelect.SetDesc = card.SetDesc
+			InputSelect.SetBadge = card.SetBadge
+			card.LabelHolder.Size = UDim2.new(1, -24, 0, 0)
+
+			local amountBox = New("TextBox", {
+				Name = "Amount",
+				Size = UDim2.new(1, -78, 0, 32),
+				Position = UDim2.fromOffset(0, 0),
+				Text = tostring(defaultAmount),
+				PlaceholderText = config.Placeholder or "Amount",
+				I18nSkip = true,
+				FontFace = Creator.Font(Enum.FontWeight.Medium),
+				TextSize = 13,
+				TextXAlignment = Enum.TextXAlignment.Left,
+				ClearTextOnFocus = false,
+				BackgroundTransparency = 0.24,
+				ThemeTag = {BackgroundColor3 = "DialogHolder", TextColor3 = "Text", PlaceholderColor3 = "SubText"}
+			}, {
+				New("UICorner", {CornerRadius = UDim.new(0, 7)}),
+				New("UIPadding", {PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 8)}),
+				New("UIStroke", {Name = "Border", Transparency = 0.38, Thickness = 1, ApplyStrokeMode = Enum.ApplyStrokeMode.Border, ThemeTag = {Color = "InElementBorder"}})
+			})
+			local amountStroke = amountBox:FindFirstChild("Border")
+			local unitButton = New("TextButton", {
+				Name = "Unit",
+				Size = UDim2.fromOffset(70, 32),
+				Position = UDim2.new(1, -70, 0, 0),
+				Text = unitById[defaultUnit].Label,
+				I18nSkip = true,
+				FontFace = Creator.Font(Enum.FontWeight.SemiBold),
+				TextSize = 12,
+				TextTruncate = Enum.TextTruncate.AtEnd,
+				BackgroundTransparency = 0.14,
+				AutoButtonColor = false,
+				ThemeTag = {BackgroundColor3 = "DialogButton", TextColor3 = "Text"}
+			}, {
+				New("UICorner", {CornerRadius = UDim.new(0, 7)}),
+				New("UIPadding", {PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 20)}),
+				New("UIStroke", {Transparency = 0.32, Thickness = 1, ApplyStrokeMode = Enum.ApplyStrokeMode.Border, ThemeTag = {Color = "InElementBorder"}}),
+				New("ImageLabel", {
+					Name = "Chevron", Image = Library:GetIcon("chevron-down") or "rbxassetid://134243273101015",
+					Size = UDim2.fromOffset(12, 12), Position = UDim2.new(1, -7, 0.5, 0), AnchorPoint = Vector2.new(1, 0.5),
+					BackgroundTransparency = 1, ThemeTag = {ImageColor3 = "SubText"}
+				})
+			})
+			New("Frame", {
+				Name = "InputSelectControl", Size = UDim2.new(1, 0, 0, 32), BackgroundTransparency = 1,
+				LayoutOrder = 4, Parent = card.LabelHolder
+			}, {amountBox, unitButton})
+
+			local amountProxy, unitProxy
+			local pendingAmount, pendingUnit
+			local function clearPending()
+				pendingAmount, pendingUnit = nil, nil
+			end
+			local function apply(amount, unitId, silent)
+				amount = tonumber(amount)
+				local unit = unitById[unitId]
+				if not finite(amount) or amount < minAmount or amount > maxAmount or not unit then
+					return false
+				end
+				local number = amount * unit.Multiplier
+				if not finite(number) then
+					return false
+				end
+				local previous = InputSelect.Value
+				if previous.Amount == amount and previous.Unit == unitId then
+					amountBox.Text = tostring(amount)
+					return true
+				end
+				InputSelect.Value = {Amount = amount, Unit = unitId, Number = number}
+				amountBox.Text = tostring(amount)
+				unitButton.Text = unit.Label
+				if amountProxy then amountProxy.Value = tostring(amount) end
+				if unitProxy then unitProxy.Value = unitId end
+				if not silent then
+					Library:SafeCallback(InputSelect.Callback, InputSelect:GetValue())
+					Library:SafeCallback(InputSelect.Changed, InputSelect:GetValue())
+					if amountProxy and previous.Amount ~= amount then
+						Library:SafeCallback(amountProxy.Callback, amountProxy.Value)
+						Library:SafeCallback(amountProxy.Changed, amountProxy.Value)
+					end
+					if unitProxy and previous.Unit ~= unitId then
+						Library:SafeCallback(unitProxy.Callback, unitId)
+						Library:SafeCallback(unitProxy.Changed, unitId)
+					end
+				end
+				return true
+			end
+
+			function InputSelect.GetValue(_self)
+				local value = InputSelect.Value
+				return {Amount = value.Amount, Unit = value.Unit, Number = value.Number}
+			end
+			function InputSelect.SetValue(_self, value, silent)
+				clearPending()
+				if type(value) ~= "table" then return false end
+				return apply(value.Amount, value.Unit, silent)
+			end
+			function InputSelect.SetAmount(_self, amount, silent)
+				clearPending()
+				return apply(amount, InputSelect.Value.Unit, silent)
+			end
+			function InputSelect.SetUnit(_self, unitId, silent)
+				clearPending()
+				return apply(InputSelect.Value.Amount, unitId, silent)
+			end
+			function InputSelect.OnChanged(_self, callback)
+				InputSelect.Changed = callback
+				callback(InputSelect:GetValue())
+			end
+			function InputSelect.Destroy(_self)
+				card:Destroy()
+				if idx then
+					Library.Options[idx] = nil
+					Library.Options[InputSelect.AmountOptionId] = nil
+					Library.Options[InputSelect.UnitOptionId] = nil
+				end
+			end
+
+			-- SaveManager already knows Input and Dropdown. These stable option IDs let it
+			-- save the two parts without teaching every existing addon a new option type.
+			if type(idx) == "string" then
+				InputSelect.AmountOptionId = idx .. "__Amount"
+				InputSelect.UnitOptionId = idx .. "__Unit"
+				amountProxy = {Type = "Input", Value = tostring(defaultAmount), Default = tostring(defaultAmount), Callback = function() end}
+				unitProxy = {Type = "Dropdown", Value = defaultUnit, Default = defaultUnit, Values = units, Multi = false, Callback = function() end}
+				-- SaveManager loads these entries in arbitrary order. A saved pair can be
+				-- finite even when combining its first entry with the current default
+				-- overflows. Hold only that first entry until the partner arrives.
+				function amountProxy.SetValue(_self, value, silent)
+					local amount = tonumber(value)
+					if not finite(amount) or amount < minAmount or amount > maxAmount then return false end
+					if apply(amount, pendingUnit or InputSelect.Value.Unit, silent) then
+						clearPending()
+						return true
+					end
+					pendingAmount = amount
+					return false
+				end
+				function unitProxy.SetValue(_self, value, silent)
+					if not unitById[value] then return false end
+					if apply(pendingAmount or InputSelect.Value.Amount, value, silent) then
+						clearPending()
+						return true
+					end
+					pendingUnit = value
+					return false
+				end
+				function amountProxy.OnChanged(_self, callback)
+					amountProxy.Changed = callback
+					callback(amountProxy.Value)
+				end
+				function unitProxy.OnChanged(_self, callback)
+					unitProxy.Changed = callback
+					callback(unitProxy.Value)
+				end
+				Library.Options[idx] = InputSelect
+				Library.Options[InputSelect.AmountOptionId] = amountProxy
+				Library.Options[InputSelect.UnitOptionId] = unitProxy
+			end
+
+			AddSignal(amountBox.Focused, function()
+				Creator.OverrideTag(amountStroke, {Color = "Accent"})
+				amountStroke.Transparency = 0.12
+			end)
+			AddSignal(amountBox.FocusLost, function()
+				Creator.OverrideTag(amountStroke, {Color = "InElementBorder"})
+				amountStroke.Transparency = 0.38
+				local oldAmount = InputSelect.Value.Amount
+				if not InputSelect:SetAmount(amountBox.Text) then
+					amountBox.Text = tostring(oldAmount)
+				elseif InputSelect.Value.Amount ~= oldAmount then
+					Library._TouchElement(InputSelect)
+				end
+			end)
+			AddSignal(unitButton.MouseButton1Click, function()
+				local items = {}
+				for _, unit in ipairs(units) do
+					local unitId = unit.Id
+					items[#items + 1] = {
+						Title = unit.Label,
+						Active = InputSelect.Value.Unit == unitId,
+						Callback = function()
+							local previousUnit = InputSelect.Value.Unit
+							if InputSelect:SetUnit(unitId) and previousUnit ~= unitId then Library._TouchElement(InputSelect) end
+						end
+					}
+				end
+				local position = unitButton.AbsolutePosition + Vector2.new(0, unitButton.AbsoluteSize.Y)
+				Library:OpenContextMenu(items, position)
+			end)
+
+			return InputSelect
 		end
 
 		return Element
