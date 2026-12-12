@@ -5364,6 +5364,17 @@ local moduleFunctions = {
 				warn "CreateWindow: a window already exists; returning it."
 				return Library.Window
 			end
+			-- Some game callbacks run without CoreGui write capability. Opting into
+			-- PlayerGui keeps background status updates available in those contexts.
+			if config.GuiParent ~= nil then
+				assert(typeof(config.GuiParent) == "Instance" and
+					(config.GuiParent:IsA("PlayerGui") or config.GuiParent:IsA("CoreGui")),
+					"Window - GuiParent must be a PlayerGui or CoreGui")
+				for _, screen in ipairs({gui, overlayGui, notifyGui}) do
+					screen.ResetOnSpawn = false
+					screen.Parent = config.GuiParent
+				end
+			end
 			-- Optional and additive: old CreateWindow calls continue to work.
 			-- InterfaceManager normally configures this later, but accepting it
 			-- here gives standalone scripts an early, flicker-free setup path.
