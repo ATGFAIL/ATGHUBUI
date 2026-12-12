@@ -3112,7 +3112,8 @@ local moduleTree, moduleContext = {
 					{80, "ModuleScript", {"Stepper"}},
 					{81, "ModuleScript", {"TagInput"}},
 					{90, "ModuleScript", {"Skeleton"}},
-					{91, "ModuleScript", {"Spinner"}}
+					{91, "ModuleScript", {"Spinner"}},
+					{95, "ModuleScript", {"FeaturePreview"}}
 				}
 			},
 			{
@@ -28964,6 +28965,172 @@ local moduleFunctions = {
 		TabGroupModule.HEADER_H = HEADER_H
 		TabGroupModule.INDENT = INDENT
 		return TabGroupModule
+	end,
+	[95] = function()
+		local _maui, moduleScript, requireModule, _getfenv, _setfenv = moduleContext(95)
+		local Root = moduleScript.Parent.Parent
+		local Creator = requireModule(Root.Creator)
+		local New, Element = Creator.New, {}
+		Element.__index = Element
+		Element.__type = "FeaturePreview"
+
+		function Element.New(parent, idx, config)
+			if type(idx) == "table" and config == nil then
+				config = idx
+			end
+			config = type(config) == "table" and config or {}
+			assert(type(config.Title) == "string" and config.Title ~= "", "FeaturePreview - Missing Title")
+
+			local Library = parent.Library
+			local tier = tostring(config.Tier or "Locked")
+			local benefits = {}
+			if type(config.Benefits) == "table" then
+				for _, benefit in ipairs(config.Benefits) do
+					if type(benefit) == "string" and benefit ~= "" then
+						benefits[#benefits + 1] = "• " .. benefit
+					end
+				end
+			end
+
+			local Preview = {Type = "FeaturePreview"}
+			local header = New("Frame", {
+				Name = "PreviewHeader",
+				Size = UDim2.new(1, 0, 0, 24),
+				BackgroundTransparency = 1,
+				LayoutOrder = 1,
+			})
+			New("ImageLabel", {
+				Name = "LockIcon",
+				Image = Library:GetIcon(config.Icon or "lock-keyhole") or Library:GetIcon("lock") or "",
+				Size = UDim2.fromOffset(16, 16),
+				Position = UDim2.fromOffset(0, 4),
+				BackgroundTransparency = 1,
+				ThemeTag = {ImageColor3 = "SubText"},
+				Parent = header,
+			})
+			local title = New("TextLabel", {
+				Name = "PreviewTitle",
+				Text = config.Title,
+				FontFace = Creator.Font(Enum.FontWeight.SemiBold),
+				TextSize = 14,
+				TextXAlignment = Enum.TextXAlignment.Left,
+				TextTruncate = Enum.TextTruncate.AtEnd,
+				Size = UDim2.new(1, -122, 1, 0),
+				Position = UDim2.fromOffset(23, 0),
+				BackgroundTransparency = 1,
+				ThemeTag = {TextColor3 = "Text"},
+				Parent = header,
+			})
+			local badge = New("TextLabel", {
+				Name = "TierBadge",
+				Text = tier,
+				FontFace = Creator.Font(Enum.FontWeight.SemiBold),
+				TextSize = 11,
+				TextTruncate = Enum.TextTruncate.AtEnd,
+				Size = UDim2.fromOffset(90, 22),
+				Position = UDim2.new(1, -90, 0, 1),
+				AnchorPoint = Vector2.new(0, 0),
+				BackgroundColor3 = Creator.GetThemeProperty("Accent"),
+				TextColor3 = Creator.AutoContrast(Creator.GetThemeProperty("Accent")),
+				ThemeTag = {BackgroundColor3 = "Accent"},
+				Parent = header,
+			}, {
+				New("UICorner", {CornerRadius = UDim.new(1, 0)}),
+				New("UIPadding", {PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8)}),
+			})
+			Creator.AddSignal(badge:GetPropertyChangedSignal("BackgroundColor3"), function()
+				badge.TextColor3 = Creator.AutoContrast(badge.BackgroundColor3)
+			end)
+
+			local description = New("TextLabel", {
+				Name = "PreviewDescription",
+				Text = tostring(config.Description or ""),
+				Visible = config.Description ~= nil and config.Description ~= "",
+				FontFace = Creator.Font(Enum.FontWeight.Regular),
+				TextSize = 12,
+				TextWrapped = true,
+				TextXAlignment = Enum.TextXAlignment.Left,
+				AutomaticSize = Enum.AutomaticSize.Y,
+				Size = UDim2.new(1, 0, 0, 0),
+				BackgroundTransparency = 1,
+				LayoutOrder = 2,
+				ThemeTag = {TextColor3 = "SubText"},
+			})
+			local benefitLabel = New("TextLabel", {
+				Name = "PreviewBenefits",
+				Text = table.concat(benefits, "\n"),
+				Visible = #benefits > 0,
+				FontFace = Creator.Font(Enum.FontWeight.Regular),
+				TextSize = 12,
+				TextWrapped = true,
+				TextXAlignment = Enum.TextXAlignment.Left,
+				AutomaticSize = Enum.AutomaticSize.Y,
+				Size = UDim2.new(1, 0, 0, 0),
+				BackgroundTransparency = 1,
+				LayoutOrder = 3,
+				ThemeTag = {TextColor3 = "Text"},
+			})
+
+			local children = {
+				New("UICorner", {CornerRadius = UDim.new(0, Creator.Radius.Card)}),
+				New("UIStroke", {Thickness = 1, Transparency = 0.35, ThemeTag = {Color = "InElementBorder"}}),
+				New("UIListLayout", {Padding = UDim.new(0, 7), SortOrder = Enum.SortOrder.LayoutOrder}),
+				New("UIPadding", {
+					PaddingTop = UDim.new(0, 12), PaddingBottom = UDim.new(0, 12),
+					PaddingLeft = UDim.new(0, 12), PaddingRight = UDim.new(0, 12),
+				}),
+				header, description, benefitLabel,
+			}
+			if type(config.Action) == "table" and type(config.Action.Callback) == "function" then
+				local action = New("TextButton", {
+					Name = "PreviewAction",
+					Text = tostring(config.Action.Title or "Learn more"),
+					FontFace = Creator.Font(Enum.FontWeight.SemiBold),
+					TextSize = 12,
+					Size = UDim2.new(1, 0, 0, 32),
+					BackgroundColor3 = Creator.GetThemeProperty("Accent"),
+					TextColor3 = Creator.AutoContrast(Creator.GetThemeProperty("Accent")),
+					LayoutOrder = 4,
+					ThemeTag = {BackgroundColor3 = "Accent"},
+				}, {New("UICorner", {CornerRadius = UDim.new(0, 7)})})
+				Creator.AddSignal(action:GetPropertyChangedSignal("BackgroundColor3"), function()
+					action.TextColor3 = Creator.AutoContrast(action.BackgroundColor3)
+				end)
+				Creator.AddSignal(action.MouseButton1Click, function()
+					Library:SafeCallback(config.Action.Callback)
+				end)
+				children[#children + 1] = action
+			end
+
+			Preview.Frame = New("Frame", {
+				Name = "AcryvenFeaturePreview",
+				Size = UDim2.new(1, 0, 0, 0),
+				AutomaticSize = Enum.AutomaticSize.Y,
+				LayoutOrder = config.LayoutOrder or 7,
+				Parent = parent.Container,
+				ThemeTag = {BackgroundColor3 = "Element", BackgroundTransparency = "ElementTransparency"},
+			}, children)
+			Preview.Root = Preview.Frame
+
+			function Preview.SetTitle(_self, text)
+				title.Text = tostring(text or "")
+			end
+			function Preview.SetDescription(_self, text)
+				local value = tostring(text or "")
+				description.Text = value
+				description.Visible = value ~= ""
+			end
+			function Preview.SetTier(_self, text)
+				badge.Text = tostring(text or "")
+			end
+			function Preview.Destroy(_self)
+				Preview.Frame:Destroy()
+			end
+
+			return Preview
+		end
+
+		return Element
 	end
 }
 do
