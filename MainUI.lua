@@ -10953,6 +10953,8 @@ local moduleFunctions = {
 		-- ============================================================================
 		local activeDragMove = nil
 		local activeDragEnd = nil
+		local activeDragTouch = nil -- the finger (InputObject) that started a touch drag
+		local activeDragMouse = false
 		local dragChangedConn = nil
 		local dragEndedConn = nil
 
@@ -10963,6 +10965,8 @@ local moduleFunctions = {
 		local function stopDragConnections()
 			activeDragMove = nil
 			activeDragEnd = nil
+			activeDragTouch = nil
+			activeDragMouse = false
 			if dragChangedConn then
 				dragChangedConn:Disconnect()
 				dragChangedConn = nil
@@ -10973,7 +10977,9 @@ local moduleFunctions = {
 			end
 		end
 
-		function Creator.BeginDrag(onMove, onEnd)
+		-- startInput (optional): the InputObject that began the drag. With it, a touch drag only follows that finger (another
+		-- finger, e.g. on the thumbstick, can no longer move or end it) and a mouse drag ignores touches.
+		function Creator.BeginDrag(onMove, onEnd, startInput)
 			if activeDragEnd then
 				local prevEnd = activeDragEnd
 				activeDragMove = nil
@@ -10982,14 +10988,26 @@ local moduleFunctions = {
 			end
 			activeDragMove = onMove
 			activeDragEnd = onEnd
+			local startType = startInput and startInput.UserInputType
+			activeDragTouch = startType == Enum.UserInputType.Touch and startInput or nil
+			activeDragMouse = startType == Enum.UserInputType.MouseButton1
 			if not dragChangedConn then
 				dragChangedConn = UserInputService.InputChanged:Connect(function(input)
 					if not activeDragMove then
 						return
 					end
-					if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
-						activeDragMove(input)
+					if activeDragTouch then
+						if input ~= activeDragTouch then
+							return
+						end
+					elseif activeDragMouse then
+						if input.UserInputType ~= Enum.UserInputType.MouseMovement then
+							return
+						end
+					elseif input.UserInputType ~= Enum.UserInputType.MouseMovement and input.UserInputType ~= Enum.UserInputType.Touch then
+						return
 					end
+					activeDragMove(input)
 				end)
 			end
 			if not dragEndedConn then
@@ -10997,11 +11015,20 @@ local moduleFunctions = {
 					if not activeDragEnd then
 						return
 					end
-					if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-						local finish = activeDragEnd
-						stopDragConnections()
-						finish(input)
+					if activeDragTouch then
+						if input ~= activeDragTouch then
+							return
+						end
+					elseif activeDragMouse then
+						if input.UserInputType ~= Enum.UserInputType.MouseButton1 then
+							return
+						end
+					elseif input.UserInputType ~= Enum.UserInputType.MouseButton1 and input.UserInputType ~= Enum.UserInputType.Touch then
+						return
 					end
+					local finish = activeDragEnd
+					stopDragConnections()
+					finish(input)
 				end)
 			end
 		end
@@ -12215,7 +12242,7 @@ local moduleFunctions = {
 							updateSV(mv.Position)
 						end, function()
 							Library._TouchElement(Colorpicker)
-						end)
+						end, input)
 					end
 				end)
 
@@ -12232,7 +12259,7 @@ local moduleFunctions = {
 							updateHue(mv.Position)
 						end, function()
 							Library._TouchElement(Colorpicker)
-						end)
+						end, input)
 					end
 				end)
 
@@ -12250,7 +12277,7 @@ local moduleFunctions = {
 								updateAlpha(mv.Position)
 							end, function()
 								Library._TouchElement(Colorpicker)
-							end)
+							end, input)
 						end
 					end)
 				end
@@ -14432,6 +14459,28 @@ local moduleFunctions = {
 			end
 
 			local dragRailX, dragRailW = nil, nil
+			local lockedScroll = nil -- the page must not scroll under a finger that is dragging the knob
+			local function placeKnob(ratio)
+				sliderDot.Position = UDim2.new(ratio, 0, 0.5, 0)
+				sliderFill.Size = UDim2.fromScale(ratio, 1)
+			end
+			local function valueRatio()
+				local range = Slider.Max - Slider.Min
+				return range ~= 0 and ((Slider.Value - Slider.Min) / range) or 0
+			end
+			local function finishDrag()
+				dragging = false
+				dragRailX = nil
+				dragRailW = nil
+				if lockedScroll then
+					lockedScroll.ScrollingEnabled = true
+					lockedScroll = nil
+				end
+				if Slider.Value ~= nil then
+					placeKnob(valueRatio()) -- settle on the stepped value
+				end
+				setThumbSize(13)
+			end
 			local function updateFromPosition(posX, useSnapshot)
 				local railX = (useSnapshot and dragRailX) or sliderRail.AbsolutePosition.X
 				local width = (useSnapshot and dragRailW) or sliderRail.AbsoluteSize.X
@@ -14439,14 +14488,25 @@ local moduleFunctions = {
 					return
 				end
 				local ratio = math.clamp((posX - railX) / width, 0, 1)
-				Slider:SetValue(Slider.Min + ((Slider.Max - Slider.Min) * ratio))
+				local value = Library:Round(math.clamp(Slider.Min + ((Slider.Max - Slider.Min) * ratio), Slider.Min, Slider.Max), Slider.Rounding)
+				if value ~= Slider.Value then
+					Slider:SetValue(value)
+				end
+				if dragging then
+					placeKnob(ratio)
+				end
 			end
 
-			local function startDrag(_input)
+			local function startDrag(input)
 				if editingNumber then
 					return
 				end
 				dragging = true
+				local scroll = sliderFrame.Frame:FindFirstAncestorWhichIsA("ScrollingFrame")
+				if scroll and scroll.ScrollingEnabled then
+					lockedScroll = scroll
+					scroll.ScrollingEnabled = false
+				end
 				-- Snapshot rail bounds so sliders that resize their own window (e.g. DPI Scale)
 				-- never oscillate in a feedback loop while dragging.
 				dragRailX = sliderRail.AbsolutePosition.X
@@ -14458,12 +14518,7 @@ local moduleFunctions = {
 						return
 					end
 					updateFromPosition(moveInput.Position.X, true)
-				end, function()
-					dragging = false
-					dragRailX = nil
-					dragRailW = nil
-					setThumbSize(13)
-				end)
+				end, finishDrag, input)
 			end
 
 			local railHitArea = New("Frame", {
@@ -14471,8 +14526,8 @@ local moduleFunctions = {
 				BackgroundTransparency = 1,
 				Active = true,
 				AnchorPoint = Vector2.new(0, 0.5),
-				Position = UDim2.new(0, -6, 0.5, 0),
-				Size = UDim2.new(1, 12, 0, 26),
+				Position = UDim2.new(0, -9, 0.5, 0), -- reaches past the rail ends so the whole knob can be grabbed
+				Size = UDim2.new(1, 18, 0, 26),
 				Parent = sliderRail
 			})
 			Creator.AddSignal(railHitArea.MouseEnter, function()
@@ -14485,14 +14540,6 @@ local moduleFunctions = {
 					setThumbSize(13)
 				end
 			end)
-			Creator.AddSignal(
-				sliderDot.InputBegan,
-				function(input)
-					if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-						startDrag(input)
-					end
-				end
-			)
 			Creator.AddSignal(
 				railHitArea.InputBegan,
 				function(input)
@@ -14507,9 +14554,8 @@ local moduleFunctions = {
 			sliderDisplay.Focused:Connect(function()
 				editingNumber = true
 				if dragging then
-					dragging = false
-					setThumbSize(13)
 					Creator.EndDrag()
+					finishDrag()
 				end
 				if Slider.Value ~= nil then
 					sliderDisplay.Text = tostring(Slider.Value)
@@ -14551,8 +14597,8 @@ local moduleFunctions = {
 			end
 			function Slider.Destroy(_self)
 				if dragging then
-					dragging = false
 					Creator.EndDrag()
+					finishDrag()
 				end
 				sliderFrame:Destroy()
 				Library.Options[idx] = nil
@@ -20159,6 +20205,13 @@ local moduleFunctions = {
 				end, thumb.Size.X.Offset)
 			end
 
+			local function placeThumbs(rLow, rHigh)
+				lowThumb.Position = UDim2.new(rLow, 0, 0.5, 0)
+				highThumb.Position = UDim2.new(rHigh, 0, 0.5, 0)
+				rangeFill.Position = UDim2.fromScale(rLow, 0)
+				rangeFill.Size = UDim2.fromScale(math.max(0, rHigh - rLow), 1)
+			end
+
 			function RangeSlider.OnChanged(_self, cb)
 				RangeSlider.Changed = cb
 				cb(RangeSlider.Value.Min, RangeSlider.Value.Max, RangeSlider.Value)
@@ -20189,10 +20242,7 @@ local moduleFunctions = {
 				local span = self.Max - self.Min
 				local rLow = span ~= 0 and ((nextLow - self.Min) / span) or 0
 				local rHigh = span ~= 0 and ((nextHigh - self.Min) / span) or 1
-				lowThumb.Position = UDim2.new(rLow, 0, 0.5, 0)
-				highThumb.Position = UDim2.new(rHigh, 0, 0.5, 0)
-				rangeFill.Position = UDim2.fromScale(rLow, 0)
-				rangeFill.Size = UDim2.fromScale(math.max(0, rHigh - rLow), 1)
+				placeThumbs(rLow, rHigh)
 				valuePill.Text = formatNum(nextLow) .. " - " .. formatNum(nextHigh)
 				if not silent then
 					Library:SafeCallback(self.Callback, nextLow, nextHigh, self.Value)
@@ -20209,18 +20259,57 @@ local moduleFunctions = {
 					return
 				end
 				local ratio = math.clamp((posX - railX) / width, 0, 1)
-				local rawVal = RangeSlider.Min + (RangeSlider.Max - RangeSlider.Min) * ratio
+				local span = RangeSlider.Max - RangeSlider.Min
+				local rawVal = RangeSlider.Min + span * ratio
+				local low, high = RangeSlider.Value.Min, RangeSlider.Value.Max
 				if activeThumb == "low" then
-					local maxLow = RangeSlider.Value.Max - RangeSlider.MinGap
-					RangeSlider:SetValue(math.min(rawVal, maxLow), RangeSlider.Value.Max)
+					rawVal = math.min(rawVal, high - RangeSlider.MinGap)
+					local stepped = Library:Round(math.clamp(rawVal, RangeSlider.Min, RangeSlider.Max), RangeSlider.Rounding)
+					if stepped ~= low then
+						RangeSlider:SetValue(stepped, high)
+					end
 				else
-					local minHigh = RangeSlider.Value.Min + RangeSlider.MinGap
-					RangeSlider:SetValue(RangeSlider.Value.Min, math.max(rawVal, minHigh))
+					rawVal = math.max(rawVal, low + RangeSlider.MinGap)
+					local stepped = Library:Round(math.clamp(rawVal, RangeSlider.Min, RangeSlider.Max), RangeSlider.Rounding)
+					if stepped ~= high then
+						RangeSlider:SetValue(low, stepped)
+					end
+				end
+				-- the knob being dragged follows the pointer; the value stays stepped
+				if activeThumb and span ~= 0 then
+					local free = math.clamp((rawVal - RangeSlider.Min) / span, 0, 1)
+					local rLow = activeThumb == "low" and free or (RangeSlider.Value.Min - RangeSlider.Min) / span
+					local rHigh = activeThumb == "high" and free or (RangeSlider.Value.Max - RangeSlider.Min) / span
+					placeThumbs(rLow, rHigh)
 				end
 			end
 
-			local function beginThumbDrag(which, inputPosX)
+			local lockedScroll = nil
+			local function finishThumbDrag()
+				if activeThumb == "low" then
+					setThumbSize(lowThumb, 13)
+				elseif activeThumb == "high" then
+					setThumbSize(highThumb, 13)
+				end
+				activeThumb = nil
+				dragRailX, dragRailW = nil, nil
+				if lockedScroll then
+					lockedScroll.ScrollingEnabled = true
+					lockedScroll = nil
+				end
+				local span = RangeSlider.Max - RangeSlider.Min
+				if span ~= 0 then
+					placeThumbs((RangeSlider.Value.Min - RangeSlider.Min) / span, (RangeSlider.Value.Max - RangeSlider.Min) / span)
+				end
+			end
+
+			local function beginThumbDrag(which, inputPosX, input)
 				activeThumb = which
+				local scroll = sliderFrame.Frame:FindFirstAncestorWhichIsA("ScrollingFrame")
+				if scroll and scroll.ScrollingEnabled then
+					lockedScroll = scroll
+					scroll.ScrollingEnabled = false
+				end
 				dragRailX = railInner.AbsolutePosition.X
 				dragRailW = railInner.AbsoluteSize.X
 				setThumbSize(which == "low" and lowThumb or highThumb, 16)
@@ -20232,15 +20321,7 @@ local moduleFunctions = {
 					if activeThumb then
 						applyDragPos(mv.Position.X)
 					end
-				end, function()
-					if activeThumb == "low" then
-						setThumbSize(lowThumb, 13)
-					elseif activeThumb == "high" then
-						setThumbSize(highThumb, 13)
-					end
-					activeThumb = nil
-					dragRailX, dragRailW = nil, nil
-				end)
+				end, finishThumbDrag, input)
 			end
 
 			Creator.AddSignal(hitArea.InputBegan, function(input)
@@ -20248,14 +20329,14 @@ local moduleFunctions = {
 					local lowDist = math.abs(input.Position.X - (lowThumb.AbsolutePosition.X + lowThumb.AbsoluteSize.X * 0.5))
 					local highDist = math.abs(input.Position.X - (highThumb.AbsolutePosition.X + highThumb.AbsoluteSize.X * 0.5))
 					local chosen = (lowDist <= highDist) and "low" or "high"
-					beginThumbDrag(chosen, input.Position.X)
+					beginThumbDrag(chosen, input.Position.X, input)
 				end
 			end)
 
 			function RangeSlider.Destroy(_self)
 				if activeThumb then
-					activeThumb = nil
 					Creator.EndDrag()
+					finishThumbDrag()
 				end
 				sliderFrame:Destroy()
 				if idx ~= nil then
