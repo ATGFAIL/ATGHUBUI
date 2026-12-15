@@ -5355,6 +5355,58 @@ local moduleFunctions = {
 			end
 		end
 		Library.Elements = Elements
+		-- One window per script across separate loads of this library. Running the same hub
+		-- twice (re-executing it, auto-execute plus a manual run) would stack two copies that
+		-- each drive the character and fight over it, so the newer copy replaces the older one.
+		-- The key is the SubTitle (every script puts its game's name there and the Freemium and
+		-- Premium editions share it); CreateWindow{InstanceKey = "..."} overrides it and
+		-- CreateWindow{SingleInstance = false} opts out.
+		function Library._InstanceRegistry()
+			local environment = _G
+			if type(getgenv) == "function" then
+				local ok, genv = pcall(getgenv)
+				if ok and type(genv) == "table" then
+					environment = genv
+				end
+			end
+			local registry = rawget(environment, "__ATGHubWindows")
+			if type(registry) ~= "table" then
+				registry = {}
+				environment.__ATGHubWindows = registry
+			end
+			return registry
+		end
+		function Library._ClaimInstance(config)
+			if config.SingleInstance == false then
+				return
+			end
+			local key = config.InstanceKey
+			if type(key) ~= "string" or key == "" then
+				key = type(config.SubTitle) == "string" and config.SubTitle or ""
+			end
+			if key == "" then
+				return
+			end
+			local registry = Library._InstanceRegistry()
+			local previous = registry[key]
+			if type(previous) == "table" and previous ~= Library and not previous.Unloaded
+				and type(previous.Destroy) == "function" then
+				pcall(previous.Destroy, previous)
+			end
+			registry[key] = Library
+			Library.InstanceKey = key
+		end
+		function Library._ReleaseInstance()
+			local key = Library.InstanceKey
+			if key == nil then
+				return
+			end
+			local registry = Library._InstanceRegistry()
+			if registry[key] == Library then
+				registry[key] = nil
+			end
+			Library.InstanceKey = nil
+		end
 		function Library.CreateWindow(_, config)
 			assert(config.Title, "Window - Missing Title")
 			if Library.Unloaded then
@@ -5365,6 +5417,7 @@ local moduleFunctions = {
 				warn "CreateWindow: a window already exists; returning it."
 				return Library.Window
 			end
+			Library._ClaimInstance(config)
 			-- Some game callbacks run without CoreGui write capability. Opting into
 			-- PlayerGui keeps background status updates available in those contexts.
 			if config.GuiParent ~= nil then
@@ -5503,6 +5556,7 @@ local moduleFunctions = {
 				return
 			end
 			Library.Unloaded = true
+			Library._ReleaseInstance()
 			for _, handler in ipairs(unloadHandlers) do
 				if handler.Connected then
 					local ok, err = pcall(handler.Callback)
@@ -9819,8 +9873,15 @@ local moduleFunctions = {
 				end
 			end
 			local function syncTabHolderCanvas()
-				local scale = Creator.GetEffectiveScale(Window.TabHolder)
-				Window.TabHolder.CanvasSize = UDim2.new(0, 0, 0, math.ceil(Window.TabHolder.UIListLayout.AbsoluteContentSize.Y / scale) + 4)
+				-- Runs deferred and on layout changes; the window may already be destroyed
+				-- (a script loaded twice replaces the first copy within the same frame).
+				local holder = Window.TabHolder
+				local layout = holder and holder:FindFirstChild("UIListLayout")
+				if not layout then
+					return
+				end
+				local scale = Creator.GetEffectiveScale(holder)
+				holder.CanvasSize = UDim2.new(0, 0, 0, math.ceil(layout.AbsoluteContentSize.Y / scale) + 4)
 			end
 			Creator.RegisterDPIScale(windowUIScale, function(newScale)
 				applyCombinedScale()
