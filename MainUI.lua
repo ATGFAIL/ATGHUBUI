@@ -10183,12 +10183,40 @@ local moduleFunctions = {
 					"UISizeConstraint",
 					{MinSize = Vector2.new(300, 165), MaxSize = Vector2.new(620, math.huge), Parent = dialog.Root}
 				)
-				dialog.Root.Size = UDim2.fromOffset(content.TextBounds.X + 40, 165)
-				if content.TextBounds.X + 40 > Window.Size.X.Offset - 120 then
-					dialog.Root.Size = UDim2.fromOffset(Window.Size.X.Offset - 120, 165)
-					content.TextWrapped = true
-					dialog.Root.Size = UDim2.fromOffset(Window.Size.X.Offset - 120, content.TextBounds.Y + 150)
+				local rawText = tostring(dialogConfig.Content or "")
+				local lineCount = select(2, string.gsub(rawText, "\n", "")) + 1
+				local maxWidth = math.max(300, math.min(620, Window.Size.X.Offset - 120))
+				local maxHeight = math.max(165, Window.Size.Y.Offset - 32)
+				local dialogWidth = math.clamp(content.TextBounds.X + 40, 300, maxWidth)
+				dialog.Root.Size = UDim2.fromOffset(dialogWidth, 165)
+				content.TextWrapped = true
+				local lastHeight = nil
+				local function updateDialogHeight()
+					if not dialog.Root or not dialog.Root.Parent or not content.Parent then
+						return
+					end
+					-- Account for explicit newlines even when every line is narrower than maxWidth,
+					-- and use lineCount * 16 as a floor before font metrics settle.
+					local measuredY = math.max(content.TextBounds.Y, lineCount * 16)
+					local targetHeight = math.clamp(measuredY + 150, 165, maxHeight)
+					if targetHeight ~= lastHeight then
+						lastHeight = targetHeight
+						dialog.Root.Size = UDim2.fromOffset(dialogWidth, targetHeight)
+						content.Size = UDim2.new(1, -40, 0, math.max(20, targetHeight - 146))
+						content.ClipsDescendants = (measuredY + 150) > maxHeight
+					end
 				end
+				updateDialogHeight()
+				local resizeConn
+				resizeConn = Creator.AddSignal(content:GetPropertyChangedSignal("TextBounds"), function()
+					if not content.Parent then
+						if resizeConn and resizeConn.Disconnect then
+							resizeConn:Disconnect()
+						end
+						return
+					end
+					updateDialogHeight()
+				end)
 				for _, button in next, dialogConfig.Buttons do
 					dialog:Button(button.Title, button.Callback)
 				end
